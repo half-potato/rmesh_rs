@@ -713,7 +713,7 @@ impl App {
             &material,
             &sh_coeffs_buf,
             aux_data_buf.as_ref(),
-            light_bake.energy_radiance_buffer(),
+            light_bake.energy_shell_color_buffer(),
         );
         let overdraw_pipelines =
             rmesh_render::OverdrawPipelines::new(&device, surface_config.format);
@@ -1247,7 +1247,7 @@ impl App {
                 &gpu.material_buffers,
                 &gpu.sh_coeffs_buf,
                 gpu.aux_data_buf.as_ref(),
-                gpu.light_bake.energy_radiance_buffer(),
+                gpu.light_bake.energy_shell_color_buffer(),
             );
 
             gpu.compute_bg = create_compute_bind_group(

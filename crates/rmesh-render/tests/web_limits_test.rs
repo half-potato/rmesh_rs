@@ -12,5 +12,6 @@ fn baked_viewer_pipelines_fit_eight_storage_buffers() {
         let _forward=rmesh_render::ForwardPipelines::new_baked(&device,formats);
         let _interval=rmesh_render::ComputeIntervalPipelines::new_baked(&device,formats);
         let _shell=rmesh_render::ShellPipeline::new_baked(&device,formats,wgpu::TextureFormat::Rgba16Float,wgpu::TextureFormat::Depth32Float);
+        let _energy_shell=rmesh_render::ShellPipeline::new_energy(&device,formats,wgpu::TextureFormat::Rgba16Float,wgpu::TextureFormat::Depth32Float);
     });
 }

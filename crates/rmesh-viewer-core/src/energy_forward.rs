@@ -217,8 +217,10 @@ pub struct EnergyForward {
     // Keep available for GPU regression readback.
     #[allow(dead_code)] // Used by GPU regression readback.
     pub(crate) radiance: wgpu::Buffer,
+    pub(crate) diffuse_buf: wgpu::Buffer,
     pub(crate) probe_raw: wgpu::Texture,
     face_tex: Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
+    filtered_lut: bool,
     #[cfg(test)]
     weights: wgpu::Buffer,
 }
@@ -244,7 +246,7 @@ impl EnergyForward {
             qa | (qb << 16)
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let cell_materials: Vec<[u32; 4]> = {
+        let mut cell_materials: Vec<[u32; 4]> = {
             use rayon::prelude::*;
             (0..scene.tet_count as usize)
                 .into_par_iter()
@@ -261,7 +263,7 @@ impl EnergyForward {
                 .collect()
         };
         #[cfg(target_arch = "wasm32")]
-        let cell_materials: Vec<[u32; 4]> = (0..scene.tet_count as usize)
+        let mut cell_materials: Vec<[u32; 4]> = (0..scene.tet_count as usize)
             .map(|i| {
                 let a = &pbr.albedo[3 * i..3 * i + 3];
                 let m = &pbr.energy_material[5 * i..5 * i + 5];
@@ -273,6 +275,60 @@ impl EnergyForward {
                 ]
             })
             .collect();
+        // When face textures are present, append a compact per-tet descriptor tail to
+        // cell_materials: 1 u32 per tet packed into vec4u (4 tets per vec4u):
+        //   0u if untextured, else (ft_mask << 24) | ft_slot (compact index in [0..T)).
+        // This keeps shade_corners within WebGPU's 8-storage-buffer cap AND compacts
+        // split diffuse/specular corner radiance from 2*M*32B down to T*64B (~190 MB saved).
+        let mut textured_tet_count = 0u64;
+        if let Some(ft) = &pbr.face_textures {
+            let tet_count = scene.tet_count as usize;
+            let words = tet_count.div_ceil(4);
+            let mut ft_meta = vec![[0u32; 4]; words];
+            let mut slot = 0u32;
+            let gnorms = if pbr.geom_normals.is_empty() {
+                &pbr.vertex_normals
+            } else {
+                &pbr.geom_normals
+            };
+            let vnorm = |vi: u32| -> Vec3 {
+                let b = vi as usize * 3;
+                if b + 2 < gnorms.len() {
+                    Vec3::new(gnorms[b], gnorms[b + 1], gnorms[b + 2]).normalize_or_zero()
+                } else {
+                    Vec3::Z
+                }
+            };
+            for (t, fids) in ft.face_ids.chunks_exact(4).enumerate() {
+                let mut nibble = (u32::from(fids[0] >= 0))
+                    | (u32::from(fids[1] >= 0) << 1)
+                    | (u32::from(fids[2] >= 0) << 2)
+                    | (u32::from(fids[3] >= 0) << 3);
+                if nibble == 0 && scene.densities[t] > 0.1 {
+                    let ids = &scene.indices[4 * t..4 * t + 4];
+                    let n0 = vnorm(ids[0]);
+                    let n1 = vnorm(ids[1]);
+                    let n2 = vnorm(ids[2]);
+                    let n3 = vnorm(ids[3]);
+                    let min_dot = n0.dot(n1)
+                        .min(n0.dot(n2))
+                        .min(n0.dot(n3))
+                        .min(n1.dot(n2))
+                        .min(n1.dot(n3))
+                        .min(n2.dot(n3));
+                    if min_dot < 0.97 {
+                        nibble = 0xf;
+                    }
+                }
+                if nibble != 0 {
+                    assert!(slot < (1u32 << 24), "textured tet count exceeds 24-bit slot limit");
+                    ft_meta[t >> 2][t & 3] = (nibble << 24) | slot;
+                    slot += 1;
+                }
+            }
+            textured_tet_count = slot as u64;
+            cell_materials.extend_from_slice(&ft_meta);
+        }
         let cell_materials = buffer(
             device,
             "cell diffuse materials",
@@ -288,7 +344,19 @@ impl EnergyForward {
         let radiance = storage(
             device,
             "material-consistent cell-corner radiance",
-            scene.tet_count as u64 * if has_face_textures { 96 } else { 32 },
+            scene.tet_count as u64 * 32 + textured_tet_count * 64,
+        );
+        let lut = crate::energy::upload_bytes(device, queue, bytemuck::cast_slice(&pbr.energy_lut));
+        let filtered_lut = device.features().contains(wgpu::Features::FLOAT32_FILTERABLE);
+        let energy_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let vertex_phong = storage(
+            device,
+            "per-vertex normal+vis0 for forward phong",
+            scene.vertex_count as u64 * 8,
         );
         let face_tex = pbr.face_textures.as_ref().map(|ft| {
             let fallback_offset = ft.albedo_rgb8.len() as u32;
@@ -300,10 +368,44 @@ impl EnergyForward {
                 let b = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 albedo_all.push(r | (g << 8) | (b << 16));
             }
-            let face_ids_buf = buffer(
+            // Pre-pack chart_id (bits 0..25) together with canonical ascending-vertex-ID
+            // face corner permutation (c0 << 26 | c1 << 28 | c2 << 30) so neither vertex
+            // nor fragment shaders touch scene vertices/indices or sort face corners.
+            let pack_tet_faces = |t: usize| -> [u32; 4] {
+                let fids = &ft.face_ids[4 * t..4 * t + 4];
+                let vi = &scene.indices[4 * t..4 * t + 4];
+                let mut out = [u32::MAX; 4];
+                for opp in 0..4usize {
+                    let fid = fids[opp];
+                    if fid >= 0 {
+                        let chart_id = fid as u32;
+                        debug_assert!(chart_id < (1u32 << 26), "chart_id exceeds 26-bit packed limit");
+                        let mut c = match opp {
+                            0 => [1u32, 2, 3],
+                            1 => [0, 2, 3],
+                            2 => [0, 1, 3],
+                            _ => [0, 1, 2],
+                        };
+                        if vi[c[1] as usize] < vi[c[0] as usize] { c.swap(0, 1); }
+                        if vi[c[2] as usize] < vi[c[0] as usize] { c.swap(0, 2); }
+                        if vi[c[2] as usize] < vi[c[1] as usize] { c.swap(1, 2); }
+                        out[opp] = chart_id | (c[0] << 26) | (c[1] << 28) | (c[2] << 30);
+                    }
+                }
+                out
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let face_packed: Vec<[u32; 4]> = {
+                use rayon::prelude::*;
+                (0..scene.tet_count as usize).into_par_iter().map(pack_tet_faces).collect()
+            };
+            #[cfg(target_arch = "wasm32")]
+            let face_packed: Vec<[u32; 4]> = (0..scene.tet_count as usize).map(pack_tet_faces).collect();
+
+            let face_packed_buf = buffer(
                 device,
-                "ft_face_ids",
-                bytemuck::cast_slice(&ft.face_ids),
+                "ft_face_packed",
+                bytemuck::cast_slice(&face_packed),
                 wgpu::BufferUsages::STORAGE,
             );
             let charts_buf = buffer(
@@ -324,9 +426,9 @@ impl EnergyForward {
                 bytemuck::cast_slice(&[fallback_offset, 0u32, 0u32, 0u32]),
                 wgpu::BufferUsages::UNIFORM,
             );
-            let ro_storage = |binding| wgpu::BindGroupLayoutEntry {
+            let ro_storage = |binding, visibility| wgpu::BindGroupLayoutEntry {
                 binding,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
@@ -334,47 +436,88 @@ impl EnergyForward {
                 },
                 count: None,
             };
+            // Vertex stage uses 3 (group 0) + 5 (group 1) = 8 storage buffers <= 8.
+            // Fragment stage uses 1 (group 0) + 2 (group 1) = 3 storage buffers <= 8.
+            let mut layout_entries = vec![
+                ro_storage(0, wgpu::ShaderStages::VERTEX),
+                ro_storage(1, wgpu::ShaderStages::VERTEX),
+                ro_storage(2, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                ro_storage(4, wgpu::ShaderStages::VERTEX),
+                ro_storage(5, wgpu::ShaderStages::VERTEX),
+                ro_storage(6, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: filtered_lut },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ];
+            if filtered_lut {
+                layout_entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                });
+            }
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("energy_face_textures_bgl"),
-                entries: &[
-                    ro_storage(0),
-                    ro_storage(1),
-                    ro_storage(2),
-                    ro_storage(3),
-                    ro_storage(4),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+                entries: &layout_entries,
             });
+            let mut bg_entries = vec![
+                wgpu::BindGroupEntry { binding: 0, resource: face_packed_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: charts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: albedo_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: info_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: buffers.indices.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: vertex_phong.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: cell_materials.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: snapshot.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&lut) },
+            ];
+            if filtered_lut {
+                bg_entries.push(wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::Sampler(&energy_sampler),
+                });
+            }
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("energy_face_textures_bg"),
                 layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buffers.vertices.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: buffers.indices.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: face_ids_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: charts_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: albedo_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: info_buf.as_entire_binding() },
-                ],
+                entries: &bg_entries,
             });
             log::info!(
                 "Uploaded entry-face albedo atlas: {} charts, {} sites ({:.1} MB)",
                 ft.charts.len() / 2,
                 ft.albedo_rgb8.len(),
-                (albedo_all.len() * 4 + ft.face_ids.len() * 4 + ft.charts.len() * 4) as f64 / 1e6,
+                (albedo_all.len() * 4 + face_packed.len() * 16 + ft.charts.len() * 4) as f64 / 1e6,
             );
             (layout, bg)
         });
-        let lut = crate::energy::upload_bytes(device, queue, bytemuck::cast_slice(&pbr.energy_lut));
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for p in scene.vertices.chunks_exact(3) {
@@ -477,12 +620,6 @@ impl EnergyForward {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let filtered_lut = device.features().contains(wgpu::Features::FLOAT32_FILTERABLE);
-        let energy_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         let source = format!(
             "{}\n{}\n{}",
             crate::energy::shader_source(filtered_lut),
@@ -538,6 +675,7 @@ impl EnergyForward {
                 (4, transport.as_entire_binding()),
                 (5, snapshot.as_entire_binding()),
                 (16, vertex_light.as_entire_binding()),
+                (22, vertex_phong.as_entire_binding()),
             ],
             vert_dispatch,
         );
@@ -551,7 +689,6 @@ impl EnergyForward {
             (8, wgpu::BindingResource::TextureView(&lut)),
             (11, cell_materials.as_entire_binding()),
             (12, buffers.indices.as_entire_binding()),
-            (15, cell_seen.as_entire_binding()),
             (21, vertex_light.as_entire_binding()),
         ];
         if filtered_lut {
@@ -707,8 +844,10 @@ impl EnergyForward {
             shade,
             last: None,
             radiance,
+            diffuse_buf: diffuse,
             probe_raw: raw,
             face_tex,
+            filtered_lut,
             #[cfg(test)]
             weights,
         }
@@ -722,10 +861,16 @@ impl EnergyForward {
         pipelines: &mut rmesh_render::ComputeIntervalPipelines,
     ) {
         if let Some((layout, bg)) = &self.face_tex {
+            let ft_src = format!(
+                "@group(1) @binding(8) var energy_lut: texture_2d<f32>;\n{}\n{}\n{}",
+                if self.filtered_lut { "@group(1) @binding(9) var energy_sampler: sampler;" } else { "" },
+                crate::energy::shader_source(self.filtered_lut),
+                include_str!("wgsl/energy_interval_ft.wgsl"),
+            );
             pipelines.set_energy_interval_ft(
                 device,
                 &self.radiance,
-                include_str!("wgsl/energy_interval_ft.wgsl"),
+                &ft_src,
                 layout,
                 bg.clone(),
             );

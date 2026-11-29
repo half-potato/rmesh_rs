@@ -242,7 +242,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>, @builtin(num_workgr
     // `tid < instance_count` keeps meaning what it did.
     let vis_idx = atomicAdd(&indirect_args.instance_count, 1u);
 
-    sort_keys[vis_idx] = ~depth_bits; // Invert for back-to-front sort
+    // Monotonic descending IEEE-754 key (handles negative power distance too).
+    sort_keys[vis_idx] = ~(depth_bits ^ select(0x80000000u, 0xFFFFFFFFu, (depth_bits & 0x80000000u) != 0u));
     sort_values[vis_idx] = tet_id;
 
     // Write compact tet id list for tiled path

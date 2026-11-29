@@ -226,7 +226,8 @@ impl WebViewer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("rmesh-web device"),
-                required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
+                required_features: adapter.features()
+                    & (wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::SHADER_F16),
                 required_limits: wgpu::Limits { max_storage_buffers_per_shader_stage: 8, ..adapter_limits.clone() },
                 ..Default::default()
             })
@@ -310,7 +311,7 @@ impl WebViewer {
             importance_enabled: true,
             importance_threshold: 0.01,
             shell_threshold: 0.1,
-            shell_erosion: 2,
+            shell_erosion: 3,
             shell_cull: true,
             shell_bias: 0.0,
             shell_only: false,
@@ -490,8 +491,7 @@ impl WebViewer {
                 shell_enabled && self.shell_cull && self.use_gpu_sort && scene.shell.face_count > 0,
             ) | if self.vertex_grab.is_some() { 2 } else { 0 }
                 | if self.use_gpu_sort && self.sort_bits == 16 { 4 } else { 0 }
-                | if scene.light_bake.uses_energy() { 16 } else { 0 }
-                | if shell_enabled || self.importance_enabled { 32 } else { 0 },
+                | if scene.light_bake.uses_energy() { 16 } else { 0 },
         };
 
         self.queue
@@ -1121,6 +1121,16 @@ impl WebViewer {
         self.flares.clear(&mut self.primitives);
         self.interaction.set_selected(None);
     }
+
+    pub fn torch_intensity(&self) -> f32 {
+        self.flares.intensity
+    }
+
+    pub fn set_torch_intensity(&mut self, intensity: f32) {
+        if intensity.is_finite() {
+            self.flares.set_intensity(intensity.clamp(0.1, 1.0));
+        }
+    }
     pub fn set_sort_mode(&mut self, mode: &str) {
         let bits = match mode {
             "gpu16" => 16,
@@ -1301,6 +1311,7 @@ impl WebViewer {
                 let mut color = p.color.unwrap_or([1.0, 1.0, 1.0, 3.0]);
                 color[3] = intensity.max(0.0);
                 p.color = Some(color);
+                self.flares.set_primitive_intensity(index, color[3]);
             }
         }
     }
@@ -1556,7 +1567,7 @@ impl WebViewer {
                     contents: bytemuck::bytes_of(&0u32),
                     usage: wgpu::BufferUsages::STORAGE,
                 });
-            scene.shell_bg = if let Some(radiance) = scene.light_bake.energy_radiance_buffer() {
+            scene.shell_bg = if let Some(radiance) = scene.light_bake.energy_shell_color_buffer() {
                 rmesh_render::create_energy_shell_bind_group(
                     &self.device,
                     &self.energy_shell_pipeline,
@@ -1613,7 +1624,7 @@ impl WebViewer {
                     contents: bytemuck::bytes_of(&0u32),
                     usage: wgpu::BufferUsages::STORAGE,
                 });
-            scene.shell_bg = if let Some(radiance) = scene.light_bake.energy_radiance_buffer() {
+            scene.shell_bg = if let Some(radiance) = scene.light_bake.energy_shell_color_buffer() {
                 rmesh_render::create_energy_shell_bind_group(
                     &self.device,
                     &self.energy_shell_pipeline,
@@ -1805,7 +1816,7 @@ impl WebViewer {
                 contents: bytemuck::bytes_of(&0u32),
                 usage: wgpu::BufferUsages::STORAGE,
             });
-        let shell_bg = if let Some(radiance) = light_bake.energy_radiance_buffer() {
+        let shell_bg = if let Some(radiance) = light_bake.energy_shell_color_buffer() {
             rmesh_render::create_energy_shell_bind_group(
                 &self.device,
                 &self.energy_shell_pipeline,

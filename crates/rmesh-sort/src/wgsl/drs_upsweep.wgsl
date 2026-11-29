@@ -106,7 +106,7 @@ fn main(
         let val = atomicLoad(&g_us[i]);
         var prev = 0u;
         if i >= laneCount {
-            prev = subgroupShuffle(atomicLoad(&g_us[i - 1u]), 0u);
+            prev = atomicLoad(&g_us[(i & ~laneMask) - 1u]);
         }
         let contribution = select(val, 0u, sg_id == laneMask) + prev;
         atomicAdd(&b_globalHist[index + gHistOffset], contribution);

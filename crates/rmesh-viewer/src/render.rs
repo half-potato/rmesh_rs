@@ -365,8 +365,7 @@ impl App {
             // no occluder rather than an invalid one.
             shell_cull_flags: u32::from(self.shell_system.cull_active())
                 | if matches!(self.sort_mode, SortMode::Gpu16) { 4 } else { 0 }
-                | if gpu.light_bake.uses_energy() { 16 } else { 0 }
-                | if self.shell_system.enabled || self.shell_system.importance_enabled { 32 } else { 0 },
+                | if gpu.light_bake.uses_energy() { 16 } else { 0 },
         };
 
         gpu.queue
@@ -968,7 +967,7 @@ impl App {
                 &gpu.material_buffers,
                 &gpu.sh_coeffs_buf,
                 gpu.aux_data_buf.as_ref(),
-                gpu.light_bake.energy_radiance_buffer(),
+                gpu.light_bake.energy_shell_color_buffer(),
             );
             gpu.shell_bg = bg;
         }

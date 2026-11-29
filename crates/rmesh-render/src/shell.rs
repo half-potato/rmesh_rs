@@ -262,7 +262,7 @@ impl ShellPipeline {
             let start=source.find("fn eval_sh_color").unwrap();
             let end=source[start..].find("struct VsOut").unwrap()+start;
             if mode == ShellMode::Energy {
-                source.replace_range(start..end, "fn eval_energy_corner(tet_id:u32, face_corner:u32) -> vec3<f32> { let b = tet_id * 4u; let p = base_colors_buf[b + face_corner]; let c = vec3<f32>(unpack2x16float(p.x), unpack2x16float(p.y).x); if (c.x + c.y + c.z > 0.0) { return c; } var sum = vec3<f32>(0.0); var n = 0.0; for (var k = 0u; k < 4u; k++) { let q = base_colors_buf[b + k]; let ck = vec3<f32>(unpack2x16float(q.x), unpack2x16float(q.y).x); if (ck.x + ck.y + ck.z > 0.0) { sum += ck; n += 1.0; } } return select(vec3<f32>(0.0), sum / n, n > 0.0); }\n");
+                source.replace_range(start..end, "fn eval_energy_corner(tet_id:u32, face_corner:u32) -> vec3<f32> { let p = base_colors_buf[tet_id]; return vec3<f32>(unpack2x16float(p.x), unpack2x16float(p.y).x); }\n");
                 source = source.replace(
                     "@group(0) @binding(9) var<storage, read> base_colors_buf: array<f32>;",
                     "@group(0) @binding(9) var<storage, read> base_colors_buf: array<vec2<u32>>;",

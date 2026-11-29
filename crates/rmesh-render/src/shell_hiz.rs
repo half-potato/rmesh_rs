@@ -150,7 +150,7 @@ pub struct ShellHiZ {
     pub texture: wgpu::Texture,
     /// All-mips view. This is what `project_compute*` samples.
     pub full_view: wgpu::TextureView,
-    _dummy_out: wgpu::Texture,
+    _dummy_out: [wgpu::Texture; 4],
     passes: Vec<HiZPass>,
     pub width: u32,
     pub height: u32,
@@ -204,22 +204,27 @@ impl ShellHiZ {
             })
             .collect();
 
-        // 1x1 dummy storage texture for unused output slots when a pass writes < 4 mips.
-        let dummy_out = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shell_hiz_dummy_out"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: HIZ_FORMAT,
-            usage: wgpu::TextureUsages::STORAGE_BINDING,
-            view_formats: &[],
+        // Four distinct 1x1 dummy storage textures (one per output slot) for unused
+        // slots when a pass writes < 4 mips. WebGPU forbids binding the same writable
+        // storage texture subresource to multiple bindings in the same dispatch.
+        let dummy_out: [wgpu::Texture; 4] = std::array::from_fn(|_| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shell_hiz_dummy_out"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HIZ_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            })
         });
-        let dummy_out_view = dummy_out.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_out_views: [wgpu::TextureView; 4] =
+            std::array::from_fn(|i| dummy_out[i].create_view(&wgpu::TextureViewDescriptor::default()));
 
         let make_params = |src_w: u32, src_h: u32, levels: u32| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -242,11 +247,11 @@ impl ShellHiZ {
                 break;
             }
         }
-        let out_view = |mip: u32, count: u32| -> &wgpu::TextureView {
+        let out_view = |slot: usize, mip: u32, count: u32| -> &wgpu::TextureView {
             if mip < count {
                 &mip_views[mip as usize]
             } else {
-                &dummy_out_view
+                &dummy_out_views[slot]
             }
         };
         {
@@ -265,19 +270,19 @@ impl ShellHiZ {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(out_view(0, init_levels)),
+                        resource: wgpu::BindingResource::TextureView(out_view(0, 0, init_levels)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(out_view(1, init_levels)),
+                        resource: wgpu::BindingResource::TextureView(out_view(1, 1, init_levels)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(out_view(2, init_levels)),
+                        resource: wgpu::BindingResource::TextureView(out_view(2, 2, init_levels)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::TextureView(out_view(3, init_levels)),
+                        resource: wgpu::BindingResource::TextureView(out_view(3, 3, init_levels)),
                     },
                 ],
             });
@@ -335,19 +340,19 @@ impl ShellHiZ {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(out_view(cur, end_mip)),
+                        resource: wgpu::BindingResource::TextureView(out_view(0, cur, end_mip)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(out_view(cur + 1, end_mip)),
+                        resource: wgpu::BindingResource::TextureView(out_view(1, cur + 1, end_mip)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(out_view(cur + 2, end_mip)),
+                        resource: wgpu::BindingResource::TextureView(out_view(2, cur + 2, end_mip)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::TextureView(out_view(cur + 3, end_mip)),
+                        resource: wgpu::BindingResource::TextureView(out_view(3, cur + 3, end_mip)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,

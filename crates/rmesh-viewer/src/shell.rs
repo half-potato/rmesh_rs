@@ -104,22 +104,12 @@ impl Default for ShellSystem {
             cull_enabled: true,
             density_threshold: 0.1,
             cull_bias: 0.0,
-            // Two layers. Erosion removes structures too thin to be opaque,
+            // Three layers. Erosion removes structures too thin to be opaque,
             // which would otherwise get an opaque shell the volume renders as
-            // nearly transparent -- at erosion 0 those facets are blatant and
-            // cost 34 dB (22.2 dB at the default threshold, against 56.2 at 2).
-            //
-            // Two is also near the ceiling here: thresholding on real opacity
-            // leaves a set that is only a few tets thick almost everywhere, so
-            // erosion 4 deletes it outright (3828 faces left, from 1.7M). That
-            // thinness is the honest shape of the data -- mean per-fragment
-            // alpha is 0.114, so genuinely opaque regions are rare.
-            //
-            // (0.1, 2) clears the project's 35dB / 0.99 SSIM bar on all three
-            // scenes measured, with the gain varying by how much solid each has:
-            // stump 46->51 fps at 56.2dB, room 32->48 at 47.0dB, bicycle
-            // 22->26 at 51.9dB. Costs one linear scan over the tets per step.
-            erosion_steps: 2,
+            // semi-transparent (at erosion 2, thin foreground posts with
+            // cumulative optical depth ~0.28 still survive and punch dark
+            // polygonal triangles over lit backgrounds).
+            erosion_steps: 3,
             face: rmesh_render::ShellFace::Exit,
             show_only: false,
             // Measured operating point (see importance.rs). Scored on sRGB

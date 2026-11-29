@@ -1,7 +1,12 @@
-// Energy interval shading with sparse entry-face linear albedo textures.
-// Integrates perspective-weighted albedo-free diffuse irradiance and specular radiance
-// over the ray segment, then evaluates the exact entry-face triangular texture stencil
-// (matching face_textures.slang) with a fast-path skip for untextured tetrahedra.
+// Energy interval shading with sparse entry-face linear albedo textures +
+// selective single-RT forward Phong shading on textured / high-curvature tets.
+//
+// Fast architecture:
+//   - Untextured low-curvature front-face tets: dense 2-vec4 vertex read, zero @group(1) reads,
+//     zero fragment storage loads, zero specular math.
+//   - Textured or high-curvature surface tets: interpolates vertex normals & light-0 visibility
+//     via perspective-correct barycentrics and evaluates the full energy closure per pixel into
+//     the single HDR render target (zero extra MRT writes).
 
 struct Uniforms {
     vp_col0: vec4<f32>,
@@ -27,47 +32,70 @@ struct Uniforms {
     shell_cull_flags: u32,
 };
 
+struct Lamp { position: vec4<f32>, color: vec4<f32>, direction: vec4<f32> };
+struct BakeSnapshot { offset: u32, count: u32, lights: u32, tet_count: u32, control: vec4<u32>, lamps: array<Lamp, 16> };
+struct Material { albedo: vec3<f32>, roughness: f32, f0: vec3<f32>, retro: f32 };
+
 @group(0) @binding(0) var<storage, read> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> tet_data: array<vec4<f32>>;
 
-// Group 1: fragment-only entry-face texture atlas + fallback per-tet albedo tail.
-// Storage buffers per stage: vertex=3 (uniforms, verts, tet_data),
-// fragment=6 (uniforms, ft_vertices, ft_indices, ft_face_ids, ft_charts, ft_albedo) <= 8.
-@group(1) @binding(0) var<storage, read> ft_vertices: array<f32>;
-@group(1) @binding(1) var<storage, read> ft_indices: array<u32>;
-@group(1) @binding(2) var<storage, read> ft_face_ids: array<vec4<i32>>;
-@group(1) @binding(3) var<storage, read> ft_charts: array<vec2<i32>>;
-@group(1) @binding(4) var<storage, read> ft_albedo: array<u32>;
-@group(1) @binding(5) var<uniform> ft_info: vec4<u32>; // .x = fallback_offset (S')
+// Group 1: entry-face texture atlas + selective forward Phong data.
+// Storage buffers per stage: vertex = 3 + 5 = 8 <= 8; fragment = 1 + 2 = 3 <= 8.
+@group(1) @binding(0) var<storage, read> ft_face_packed: array<vec4<u32>>;
+@group(1) @binding(1) var<storage, read> ft_charts: array<vec2<u32>>;
+@group(1) @binding(2) var<storage, read> ft_albedo: array<u32>;
+@group(1) @binding(3) var<uniform> ft_info: vec4<u32>; // .x = fallback_offset
+@group(1) @binding(4) var<storage, read> tet_indices: array<vec4<u32>>;
+@group(1) @binding(5) var<storage, read> vertex_phong: array<vec2<u32>>;
+@group(1) @binding(6) var<storage, read> cell_materials: array<vec4<u32>>;
+@group(1) @binding(7) var<uniform> snapshot: BakeSnapshot;
+
+fn unpack_material_ft(packed: vec4<u32>) -> Material {
+    let a = unpack2x16unorm(packed.x);
+    let b = unpack2x16unorm(packed.y);
+    let c = unpack2x16unorm(packed.z);
+    let d = unpack2x16unorm(packed.w);
+    return Material(vec3<f32>(a.x, a.y, b.x), b.y, vec3<f32>(c.x, c.y, d.x), d.y);
+}
+
+fn unpack_vphong(p: vec2<u32>) -> vec4<f32> {
+    let xy = unpack2x16float(p.x);
+    let zw = unpack2x16float(p.y);
+    return vec4<f32>(xy.x, xy.y, zw.x, zw.y);
+}
 
 struct EnergyIntervalFtVsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) inv_z_back: f32,
-    @location(1) d_front_s: Color3,
-    @location(2) d_back_s: Color3,
-    @location(3) s_front_s: Color3,
-    @location(4) s_back_s: Color3,
+    // Pack b_oz[0..3] into the .w lanes of the 4 Color4 varyings.
+    @location(1) d_front_b0: Color4,
+    @location(2) d_back_b1: Color4,
+    @location(3) s_front_b2: Color4,
+    @location(4) s_back_b3: Color4,
     // (inv_w_min, density, coverage)
     @location(5) @interpolate(flat) params: vec3<f32>,
-    @location(6) @interpolate(flat) tet_id: u32,
+    // chart_info.x == 0xffffffffu: untextured low-curvature tet (Gouraud fast path)
+    // chart_info.x == 0xfffffffeu: constant/fallback rgb8 pre-fetched into chart_info.y
+    // else: chart_info.x = site offset, chart_info.y = n | (c0<<16) | (c1<<18) | (c2<<20)
+    @location(6) @interpolate(flat) chart_info: vec2<u32>,
+    // Perspective-weighted interpolated (nx, ny, nz, vis0) at the front entry point.
+    @location(7) n_vis: Color4,
+    @location(8) @interpolate(flat) tet_id: u32,
 };
 
 @vertex
 fn vs_energy(@builtin(vertex_index) vid: u32) -> EnergyIntervalFtVsOut {
     let tet = vid / 5u;
-    let pos_depth = verts[vid * 3u + 0u];
-    let packed_d = bitcast<vec4<u32>>(verts[vid * 3u + 1u]);
-    let packed_s = bitcast<vec4<u32>>(verts[vid * 3u + 2u]);
+    let local_v = vid - tet * 5u;
+    let pos_depth = verts[vid * 2u + 0u];
+    let packed_d = bitcast<vec4<u32>>(verts[vid * 2u + 1u]);
     let td = tet_data[tet];
+    let tet_id = bitcast<u32>(td.w);
 
     let d0 = unpack2x16float(packed_d.x);
     let d1 = unpack2x16float(packed_d.y);
     let d2 = unpack2x16float(packed_d.z);
-
-    let s0 = unpack2x16float(packed_s.x);
-    let s1 = unpack2x16float(packed_s.y);
-    let s2 = unpack2x16float(packed_s.z);
 
     let inv_near = 1.0 / uniforms.near_plane;
     let inv_far = 1.0 / uniforms.far_plane;
@@ -75,12 +103,59 @@ fn vs_energy(@builtin(vertex_index) vid: u32) -> EnergyIntervalFtVsOut {
     var out: EnergyIntervalFtVsOut;
     out.position = vec4<f32>(pos_depth.xy, pos_depth.z, 1.0);
     out.inv_z_back = fma(pos_depth.w, inv_far - inv_near, inv_near);
-    out.d_front_s = Color3(vec3<f32>(d0.x, d0.y, d1.x));
-    out.d_back_s = Color3(vec3<f32>(d1.y, d2.x, d2.y));
-    out.s_front_s = Color3(vec3<f32>(s0.x, s0.y, s1.x));
-    out.s_back_s = Color3(vec3<f32>(s1.y, s2.x, s2.y));
     out.params = td.xyz;
-    out.tet_id = bitcast<u32>(td.w);
+    out.tet_id = tet_id;
+
+    if (tet_id == 0x7f7fffffu) {
+        out.d_front_b0 = Color4(vec4<f32>(d0.x, d0.y, d1.x, 0.0));
+        out.d_back_b1 = Color4(vec4<f32>(d1.y, d2.x, d2.y, 0.0));
+        out.s_front_b2 = Color4(0.0);
+        out.s_back_b3 = Color4(0.0);
+        out.chart_info = vec2<u32>(0xffffffffu, 0u);
+        out.n_vis = Color4(0.0);
+        return out;
+    }
+
+    let m = uniforms.tet_count;
+    let packed_s = bitcast<vec4<u32>>(verts[10u * m + vid]);
+    let s0 = unpack2x16float(packed_s.x);
+    let s1 = unpack2x16float(packed_s.y);
+    let s2 = unpack2x16float(packed_s.z);
+    let b01 = unpack2x16unorm(packed_d.w);
+    let b23 = unpack2x16unorm(packed_s.w);
+
+    out.d_front_b0 = Color4(vec4<f32>(d0.x, d0.y, d1.x, b01.x));
+    out.d_back_b1 = Color4(vec4<f32>(d1.y, d2.x, d2.y, b01.y));
+    out.s_front_b2 = Color4(vec4<f32>(s0.x, s0.y, s1.x, b23.x));
+    out.s_back_b3 = Color4(vec4<f32>(s1.y, s2.x, s2.y, b23.y));
+
+    let ids = tet_indices[tet_id];
+    let nv = unpack_vphong(vertex_phong[ids.x]) * b01.x
+           + unpack_vphong(vertex_phong[ids.y]) * b01.y
+           + unpack_vphong(vertex_phong[ids.z]) * b23.x
+           + unpack_vphong(vertex_phong[ids.w]) * b23.y;
+    out.n_vis = Color4(nv);
+
+    // Only fan corners 0..3 are provoking vertices of triangles 0..3.
+    if (local_v < 4u) {
+        let opp_packed = bitcast<u32>(tet_data[m + tet].x);
+        let opp = (opp_packed >> (local_v * 2u)) & 3u;
+        let pf = ft_face_packed[tet_id][opp];
+        if (pf == 0xffffffffu) {
+            out.chart_info = vec2<u32>(0xfffffffeu, ft_albedo[ft_info.x + tet_id]);
+        } else {
+            let chart_id = pf & 0x03ffffffu;
+            let perm = pf >> 26u;
+            let ch = ft_charts[chart_id];
+            if (ch.y <= 1u) {
+                out.chart_info = vec2<u32>(0xfffffffeu, ft_albedo[ch.x]);
+            } else {
+                out.chart_info = vec2<u32>(ch.x, (ch.y & 0xffffu) | (perm << 16u));
+            }
+        }
+    } else {
+        out.chart_info = vec2<u32>(0xffffffffu, 0u);
+    }
     return out;
 }
 
@@ -89,137 +164,6 @@ fn phi_from_alpha(x: f32, alpha: f32) -> f32 {
         return 1.0 + x * (-0.5 + x * (1.0 / 6.0 + x * (-1.0 / 24.0)));
     }
     return alpha / x;
-}
-
-fn unpack_rgb8(w: u32) -> vec3<f32> {
-    return vec3<f32>(
-        f32(w & 0xffu),
-        f32((w >> 8u) & 0xffu),
-        f32((w >> 16u) & 0xffu),
-    ) * (1.0 / 255.0);
-}
-
-fn load_vert(idx: u32) -> vec3<f32> {
-    let b = idx * 3u;
-    return vec3<f32>(ft_vertices[b], ft_vertices[b + 1u], ft_vertices[b + 2u]);
-}
-
-fn sample_entry_albedo(tet_id: u32, ray_xy: vec2<f32>, z_f_raw: f32) -> vec3<f32> {
-    let fids = ft_face_ids[tet_id];
-    // Fast path: untextured tet skips vertex loads, barycentrics, and chart lookup.
-    if (fids.x < 0 && fids.y < 0 && fids.z < 0 && fids.w < 0) {
-        return unpack_rgb8(ft_albedo[ft_info.x + tet_id]);
-    }
-
-    let ib = tet_id * 4u;
-    let vi = vec4<u32>(
-        ft_indices[ib],
-        ft_indices[ib + 1u],
-        ft_indices[ib + 2u],
-        ft_indices[ib + 3u],
-    );
-    let v0 = load_vert(vi.x);
-    let v1 = load_vert(vi.y);
-    let v2 = load_vert(vi.z);
-    let v3 = load_vert(vi.w);
-
-    let a = v1 - v0;
-    let b = v2 - v0;
-    let c = v3 - v0;
-    let bc = cross(b, c);
-    let det = dot(a, bc);
-    if (abs(det) < 1e-30) {
-        return unpack_rgb8(ft_albedo[ft_info.x + tet_id]);
-    }
-    let ca = cross(c, a);
-    let ab = cross(a, b);
-    let inv_det = 1.0 / det;
-
-    let c2w = mat3x3<f32>(
-        uniforms.c2w_col0.xyz,
-        uniforms.c2w_col1.xyz,
-        uniforms.c2w_col2.xyz,
-    );
-    let ray_dir = c2w * vec3<f32>(ray_xy, 1.0);
-    let p_enter = uniforms.cam_pos_pad.xyz + ray_dir * z_f_raw;
-    let p = p_enter - v0;
-
-    let u = vec3<f32>(dot(p, bc), dot(p, ca), dot(p, ab)) * inv_det;
-    let bary = vec4<f32>(1.0 - u.x - u.y - u.z, u.x, u.y, u.z);
-    let du = vec3<f32>(dot(ray_dir, bc), dot(ray_dir, ca), dot(ray_dir, ab)) * inv_det;
-    let dbary = vec4<f32>(-du.x - du.y - du.z, du.x, du.y, du.z);
-
-    // Entry face: bary[j] increases along the ray (dbary[j] > 0) and vanishes at p_enter.
-    var opposite = -1;
-    var best_abs = 1e30;
-    for (var j = 0; j < 4; j++) {
-        if (dbary[j] > 0.0) {
-            let abv = abs(bary[j]);
-            if (abv < best_abs) {
-                best_abs = abv;
-                opposite = j;
-            }
-        }
-    }
-    if (opposite < 0) {
-        opposite = 0;
-        for (var j = 1; j < 4; j++) {
-            if (abs(bary[j]) < abs(bary[opposite])) {
-                opposite = j;
-            }
-        }
-    }
-
-    let chart = fids[opposite];
-    if (chart < 0) {
-        return unpack_rgb8(ft_albedo[ft_info.x + tet_id]);
-    }
-
-    let ch = ft_charts[u32(chart)];
-    let offset = ch.x;
-    let n = ch.y;
-    if (n <= 1) {
-        return unpack_rgb8(ft_albedo[u32(offset)]);
-    }
-
-    // Canonical ascending global vertex-ID order agrees across both tets sharing the face.
-    var c0 = 0u;
-    var c1 = 1u;
-    var c2 = 2u;
-    if (opposite == 0) { c0 = 1u; c1 = 2u; c2 = 3u; }
-    else if (opposite == 1) { c0 = 0u; c1 = 2u; c2 = 3u; }
-    else if (opposite == 2) { c0 = 0u; c1 = 1u; c2 = 3u; }
-
-    if (vi[c1] < vi[c0]) { let t = c0; c0 = c1; c1 = t; }
-    if (vi[c2] < vi[c0]) { let t = c0; c0 = c2; c2 = t; }
-    if (vi[c2] < vi[c1]) { let t = c1; c1 = c2; c2 = t; }
-
-    var uvw = max(vec3<f32>(bary[c0], bary[c1], bary[c2]), vec3<f32>(0.0));
-    uvw /= max(uvw.x + uvw.y + uvw.z, 1e-20);
-
-    let xy = uvw.yz * f32(n - 1);
-    let ii = min(i32(floor(xy.x)), n - 2);
-    var jj = min(i32(floor(xy.y)), n - 2);
-    if (ii + jj >= n - 1 && jj > 0) {
-        jj -= 1;
-    }
-    let fx = xy.x - f32(ii);
-    let fy = xy.y - f32(jj);
-    var si = vec3<i32>(ii, ii + 1, ii);
-    var sj = vec3<i32>(jj, jj, jj + 1);
-    var w = vec3<f32>(1.0 - fx - fy, fx, fy);
-    if (fx + fy > 1.0 && ii + jj < n - 2) {
-        si = vec3<i32>(ii + 1, ii, ii + 1);
-        sj = vec3<i32>(jj, jj + 1, jj + 1);
-        w = vec3<f32>(1.0 - fy, 1.0 - fx, fx + fy - 1.0);
-    }
-
-    let s0 = u32(offset + sj.x * n - (sj.x * (sj.x - 1)) / 2 + si.x);
-    let s1 = u32(offset + sj.y * n - (sj.y * (sj.y - 1)) / 2 + si.y);
-    let s2 = u32(offset + sj.z * n - (sj.z * (sj.z - 1)) / 2 + si.z);
-    return unpack_rgb8(ft_albedo[s0]) * w.x
-         + unpack_rgb8(ft_albedo[s1]) * w.y
-         + unpack_rgb8(ft_albedo[s2]) * w.z;
 }
 
 @fragment
@@ -236,18 +180,18 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
     var z_f = z_f_raw;
     let sf_f = ScalarF(z_f_raw * in.params.x);
     let sf_b = ScalarF(z_b * in.params.x);
-    var d_front = in.d_front_s * sf_f;
-    let d_back = in.d_back_s * sf_b;
-    var s_front = in.s_front_s * sf_f;
-    let s_back = in.s_back_s * sf_b;
+    var d_front = in.d_front_b0.xyz * sf_f;
+    let d_back = in.d_back_b1.xyz * sf_b;
 
+    var min_t_frac = ScalarF(0.0);
+    var clipped = false;
     if (uniforms.min_t > 0.0 && z_f < uniforms.min_t) {
         let start = min(z_b, max(z_f, uniforms.min_t / ray_scale));
         if (start > z_f) {
-            let frac = ScalarF(clamp((start - z_f) / max(z_b - z_f, 1e-20), 0.0, 1.0));
-            d_front = mix(d_front, d_back, frac);
-            s_front = mix(s_front, s_back, frac);
+            min_t_frac = ScalarF(clamp((start - z_f) / max(z_b - z_f, 1e-20), 0.0, 1.0));
+            d_front = mix(d_front, d_back, min_t_frac);
             z_f = start;
+            clipped = true;
         }
     }
 
@@ -262,16 +206,132 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
     let phi_val = phi_from_alpha(od, alpha);
     let w0 = ScalarF(phi_val - alpha_t);
     let w1 = ScalarF(1.0 - phi_val);
-    let diff_int = vec3<f32>(max(d_back * w0 + d_front * w1, Color3(0.0)));
-    let spec_int = vec3<f32>(max(s_back * w0 + s_front * w1, Color3(0.0)));
+    let diff_int = max(d_back * w0 + d_front * w1, Color3(0.0));
 
-    let albedo = sample_entry_albedo(in.tet_id, ray_xy, z_f_raw);
-    let rgb = diff_int * albedo + spec_int;
+    // Fast path 1: untextured low-curvature tet — zero storage loads, pure Gouraud.
+    if (in.chart_info.x == 0xffffffffu) {
+        return vec4<f32>(vec3<f32>(diff_int), alpha) * in.params.z;
+    }
+
+    var s_front = in.s_front_b2.xyz * sf_f;
+    let s_back = in.s_back_b3.xyz * sf_b;
+    if (clipped) {
+        s_front = mix(s_front, s_back, min_t_frac);
+    }
+    let spec_int = max(s_back * w0 + s_front * w1, Color3(0.0));
+
+    // Resolve entry-face albedo (chart or per-tet fallback).
+    var albedo: vec3<f32>;
+    if (in.chart_info.x == 0xfffffffeu) {
+        albedo = unpack4x8unorm(in.chart_info.y).xyz;
+    } else {
+        let offset = i32(in.chart_info.x);
+        let chart_meta = in.chart_info.y;
+        let n = i32(chart_meta & 0xffffu);
+        let c0 = (chart_meta >> 16u) & 3u;
+        let c1 = (chart_meta >> 18u) & 3u;
+        let c2 = (chart_meta >> 20u) & 3u;
+
+        let b_oz = vec4<f32>(
+            f32(in.d_front_b0.w),
+            f32(in.d_back_b1.w),
+            f32(in.s_front_b2.w),
+            f32(in.s_back_b3.w),
+        );
+        var uvw = max(vec3<f32>(b_oz[c0], b_oz[c1], b_oz[c2]), vec3<f32>(0.0));
+        uvw /= max(uvw.x + uvw.y + uvw.z, 1e-20);
+
+        let xy = uvw.yz * f32(n - 1);
+        let ii = min(i32(floor(xy.x)), n - 2);
+        var jj = min(i32(floor(xy.y)), n - 2);
+        if (ii + jj >= n - 1 && jj > 0) {
+            jj -= 1;
+        }
+        let fx = xy.x - f32(ii);
+        let fy = xy.y - f32(jj);
+        let row_j = offset + jj * n - ((jj * (jj - 1)) >> 1u);
+        let row_j1 = row_j + (n - jj);
+
+        var s0: u32;
+        var s1: u32;
+        var s2: u32;
+        var w: vec3<f32>;
+        if (fx + fy > 1.0 && ii + jj < n - 2) {
+            s0 = u32(row_j + ii + 1);
+            s1 = u32(row_j1 + ii);
+            s2 = u32(row_j1 + ii + 1);
+            w = vec3<f32>(1.0 - fy, 1.0 - fx, fx + fy - 1.0);
+        } else {
+            s0 = u32(row_j + ii);
+            s1 = u32(row_j + ii + 1);
+            s2 = u32(row_j1 + ii);
+            w = vec3<f32>(1.0 - fx - fy, fx, fy);
+        }
+        albedo = unpack4x8unorm(ft_albedo[s0]).xyz * w.x
+               + unpack4x8unorm(ft_albedo[s1]).xyz * w.y
+               + unpack4x8unorm(ft_albedo[s2]).xyz * w.z;
+    }
+
+    // Selective single-RT Forward Phong for 1-light scenes (multi-light falls back to Gouraud).
+    if (snapshot.lights == 1u) {
+        let vis = clamp(f32(in.n_vis.w) * f32(sf_f), 0.0, 1.0);
+        var direct = vec3<f32>(0.0);
+        if (vis > 0.0) {
+            let m = unpack_material_ft(cell_materials[in.tet_id]);
+            let c2w = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
+            let ray_world = c2w * vec3<f32>(ray_xy, 1.0);
+            let p = uniforms.cam_pos_pad.xyz + ray_world * z_f;
+            let v = -energy_unit(ray_world);
+            let n_raw = energy_unit(vec3<f32>(in.n_vis.xyz));
+            let co_raw = dot(n_raw, v);
+            let n = select(n_raw, energy_unit(n_raw + (0.05 - co_raw) * v), co_raw < 0.05);
+
+            let lamp = snapshot.lamps[0];
+            let delta = lamp.position.xyz - p;
+            let dist2 = dot(delta, delta);
+            let inv_d = inverseSqrt(max(dist2, 1e-12));
+            let l = delta * inv_d;
+            var emission = 1.0;
+            if (lamp.position.w > 0.5) {
+                emission = smoothstep(
+                    lamp.direction.w,
+                    min(1.0, lamp.direction.w + 0.1),
+                    dot(-l, lamp.direction.xyz),
+                );
+            }
+            let power = lamp.color.rgb * (lamp.color.w * emission * vis / max(dist2, 1e-6));
+            direct = energy_source(n, l, v, m.roughness, m.f0, albedo, m.retro) * power;
+        }
+        let rgb = direct * alpha + vec3<f32>(spec_int);
+        return vec4<f32>(rgb, alpha) * in.params.z;
+    }
+
+    let rgb = vec3<f32>(diff_int) * albedo + vec3<f32>(spec_int);
     return vec4<f32>(rgb, alpha) * in.params.z;
 }
 
+struct OverdrawVsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) inv_z_back: f32,
+    @location(1) @interpolate(flat) params: vec3<f32>,
+};
+
+@vertex
+fn vs_overdraw(@builtin(vertex_index) vid: u32) -> OverdrawVsOut {
+    let tet = vid / 5u;
+    let pos_depth = verts[vid * 2u + 0u];
+    let td = tet_data[tet];
+    let inv_near = 1.0 / uniforms.near_plane;
+    let inv_far = 1.0 / uniforms.far_plane;
+    var out: OverdrawVsOut;
+    out.position = vec4<f32>(pos_depth.xy, pos_depth.z, 1.0);
+    out.inv_z_back = fma(pos_depth.w, inv_far - inv_near, inv_near);
+    out.params = td.xyz;
+    return out;
+}
+
 @fragment
-fn fs_overdraw(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
+fn fs_overdraw(in: OverdrawVsOut) -> @location(0) vec4<f32> {
     let inv_near = 1.0 / uniforms.near_plane;
     let inv_far = 1.0 / uniforms.far_plane;
     var z_f = 1.0 / fma(in.position.z, inv_far - inv_near, inv_near);

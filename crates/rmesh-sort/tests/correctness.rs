@@ -26,7 +26,21 @@ const SEED: u64 = 0xA1B2_C3D4;
 /// 4_800_000 is the threshold cpu.rs cites for the Basic backend going
 /// out-of-order; 8_388_608 is roughly the viewer's working set on the
 /// `room_pbr_refined` scene (6.1M tets, next_pow2 = 8M).
-const SIZES: &[u32] = &[1, 64, 1_024, 65_536, 1_048_576, 4_800_000, 8_388_608];
+const SIZES: &[u32] = &[
+    1,
+    64,
+    1_024,
+    65_536,
+    67_585,    // effectiveTB = 34 (remainder = 34)
+    65_537,    // effectiveTB = 33 (effectiveTB % 32 == 1!)
+    264_193,   // effectiveTB = 129 (1 full SCAN_DIM + remainder 1!)
+    266_241,   // effectiveTB = 130
+    329_729,   // effectiveTB = 161 (1 full SCAN_DIM + remainder 33 -> % 32 == 1!)
+    1_048_576,
+    2_141_298, // real viewer visible_count
+    4_800_000,
+    8_388_608,
+];
 
 fn try_gpu(require_subgroup: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
     let extra = if require_subgroup {
@@ -81,7 +95,7 @@ fn run_sort(
     }
     queue.write_buffer(&keys_a, 0, bytemuck::cast_slice(&keys_padded));
     queue.write_buffer(&values_a, 0, bytemuck::cast_slice(&values_padded));
-    queue.write_buffer(state.num_keys_buf(), 0, bytemuck::bytes_of(&n_pow2));
+    queue.write_buffer(state.num_keys_buf(), 0, bytemuck::bytes_of(&n));
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     let result_in_b =
@@ -195,6 +209,108 @@ fn run_correctness(backend: SortBackend, require_subgroup: bool) {
 #[test]
 fn drs_radix_sort_correctness() {
     run_correctness(SortBackend::Drs, true);
+}
+
+#[test]
+fn drs_reused_state_varying_non_pow2_counts_and_distributions() {
+    let Some((device, queue)) = try_gpu(true) else {
+        eprintln!("skipping DRS stress test: no compatible GPU adapter");
+        return;
+    };
+    let max_n: u32 = 512 * 1024; // 256 thread blocks
+    let pipelines = RadixSortPipelines::new(&device, 1, SortBackend::Drs);
+    let state = RadixSortState::new(&device, max_n, 32, 1, SortBackend::Drs);
+    state.upload_configs(&queue);
+
+    let buf = |label: &str| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (max_n as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    };
+    let keys_a = buf("stress_keys_a");
+    let values_a = buf("stress_values_a");
+    let rb_keys = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stress_rb_k"),
+        size: (max_n as u64) * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let rb_vals = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stress_rb_v"),
+        size: (max_n as u64) * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    // Cover every effectiveTB % 32 residue (including %32 == 1), full+partial SCAN_DIM
+    // partitions, partial wave boundaries (finalPartSize = 1, 31, 32, 33, 255, 256, 257, 2047),
+    // and shrinking/growing counts on the SAME RadixSortState.
+    let counts: &[u32] = &[
+        2048 * 160 + 1,    // effectiveTB = 161 (128 + 33 -> %32 == 1)
+        2048 * 128 + 1,    // effectiveTB = 129 (128 + 1 -> %32 == 1)
+        2048 * 32 + 1,     // effectiveTB = 33 (%32 == 1)
+        2048 * 64 + 31,    // effectiveTB = 65 (%32 == 1)
+        2048 * 96 + 257,   // effectiveTB = 97 (%32 == 1), wave boundary
+        2048 * 127 + 2047, // effectiveTB = 128, finalPartSize = 2047
+        2048 * 130 + 33,   // effectiveTB = 131, finalPartSize = 33
+        2048 * 192 + 255,  // effectiveTB = 193 (%32 == 1)
+        2048 * 224 + 512,  // effectiveTB = 225 (%32 == 1)
+        1,
+        31,
+        32,
+        33,
+        255,
+        256,
+        257,
+        2047,
+        2048,
+        2049,
+        2048 * 160 + 1000,
+    ];
+
+    for (case_idx, &n) in counts.iter().enumerate() {
+        let mut rng = ChaCha8Rng::seed_from_u64(SEED ^ (n as u64) ^ (case_idx as u64));
+        // Alternate uniform random keys with clustered depth-like keys (identical high byte)
+        // to stress subgroupAll uniform-digit fast paths.
+        let keys: Vec<u32> = if case_idx % 2 == 0 {
+            (0..n).map(|_| rng.random::<u32>()).collect()
+        } else {
+            (0..n).map(|_| 0x3f80_0000u32 | (rng.random::<u32>() & 0x000f_ffff)).collect()
+        };
+        let values: Vec<u32> = (0..n).collect();
+
+        queue.write_buffer(&keys_a, 0, bytemuck::cast_slice(&keys));
+        queue.write_buffer(&values_a, 0, bytemuck::cast_slice(&values));
+        queue.write_buffer(state.num_keys_buf(), 0, bytemuck::bytes_of(&n));
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        let in_b = record_radix_sort(&mut enc, &device, &pipelines, &state, &keys_a, &values_a);
+        let (sk, sv) = if in_b { (state.keys_b(), state.values_b()) } else { (&keys_a, &values_a) };
+        enc.copy_buffer_to_buffer(sk, 0, &rb_keys, 0, (n as u64) * 4);
+        enc.copy_buffer_to_buffer(sv, 0, &rb_vals, 0, (n as u64) * 4);
+        queue.submit([enc.finish()]);
+
+        let read = |b: &wgpu::Buffer| -> Vec<u32> {
+            let slice = b.slice(..(n as u64) * 4);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let d = slice.get_mapped_range();
+            let v = bytemuck::cast_slice(&d).to_vec();
+            drop(d);
+            b.unmap();
+            v
+        };
+        let sk_out = read(&rb_keys);
+        let sv_out = read(&rb_vals);
+        check_correctness(SortBackend::Drs, n, &keys, &sk_out, &sv_out);
+    }
 }
 
 #[test]

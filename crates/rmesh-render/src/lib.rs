@@ -4117,9 +4117,9 @@ impl ComputeIntervalPipelines {
         });
         let use_f16 = device.features().contains(wgpu::Features::SHADER_F16);
         let full_source = if use_f16 {
-            format!("enable f16;\nalias ScalarF = f16;\nalias Color3 = vec3<f16>;\n{render_source}")
+            format!("enable f16;\nalias ScalarF = f16;\nalias Color3 = vec3<f16>;\nalias Color4 = vec4<f16>;\n{render_source}")
         } else {
-            format!("alias ScalarF = f32;\nalias Color3 = vec3<f32>;\n{render_source}")
+            format!("alias ScalarF = f32;\nalias Color3 = vec3<f32>;\nalias Color4 = vec4<f32>;\n{render_source}")
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("energy_interval.wgsl"),
@@ -4250,9 +4250,9 @@ impl ComputeIntervalPipelines {
         });
         let use_f16 = device.features().contains(wgpu::Features::SHADER_F16);
         let full_source = if use_f16 {
-            format!("enable f16;\nalias ScalarF = f16;\nalias Color3 = vec3<f16>;\n{render_source}")
+            format!("enable f16;\nalias ScalarF = f16;\nalias Color3 = vec3<f16>;\nalias Color4 = vec4<f16>;\n{render_source}")
         } else {
-            format!("alias ScalarF = f32;\nalias Color3 = vec3<f32>;\n{render_source}")
+            format!("alias ScalarF = f32;\nalias Color3 = vec3<f32>;\nalias Color4 = vec4<f32>;\n{render_source}")
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("energy_interval_ft.wgsl"),
@@ -4313,7 +4313,7 @@ impl ComputeIntervalPipelines {
             layout: Some(&overdraw_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_energy"),
+                entry_point: Some("vs_overdraw"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },

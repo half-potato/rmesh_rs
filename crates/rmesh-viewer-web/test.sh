@@ -66,9 +66,9 @@ for i in $(seq 1 90); do
 done
 
 # Pull the in-page log + a screenshot via DevTools.
-python3 - "$TARGET" "$SHOT" <<'PYEOF'
+python3 - "$TARGET" "$SHOT" "$DEV_PORT" <<'PYEOF'
 import sys, json, base64, socket, struct, secrets
-target, shot = sys.argv[1], sys.argv[2]
+target, shot, dev_port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 
 def ws_handshake(host, port, path):
     s = socket.create_connection((host, port))
@@ -94,7 +94,7 @@ def ws_recv(s):
         d += c
     return d
 
-s = ws_handshake("localhost", 9333, f"/devtools/page/{target}")
+s = ws_handshake("localhost", dev_port, f"/devtools/page/{target}")
 ws_send(s, json.dumps({"id":1,"method":"Runtime.evaluate","params":{"expression":"document.getElementById('log').textContent","returnByValue":True}}))
 log_resp = json.loads(ws_recv(s).decode())
 print("--- in-page log ---")

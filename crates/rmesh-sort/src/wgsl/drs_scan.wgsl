@@ -61,7 +61,7 @@ fn main(
         let val = select(g_scan[gtid], 0u, sg_id == laneMask);
         var prev = 0u;
         if gtid >= laneCount {
-            prev = subgroupShuffle(g_scan[gtid - 1u], 0u);
+            prev = g_scan[(gtid & ~laneMask) - 1u];
         }
         b_passHist[index + deviceOffset] = val + prev + reduction;
 
@@ -92,7 +92,7 @@ fn main(
             let val = select(g_scan[gtid], 0u, sg_id == laneMask);
             var prev = 0u;
             if gtid >= laneCount {
-                prev = subgroupShuffle(g_scan[(gtid & ~laneMask) - 1u], 0u);
+                prev = g_scan[(gtid & ~laneMask) - 1u];
             }
             b_passHist[index + deviceOffset] = val + prev + reduction;
         }

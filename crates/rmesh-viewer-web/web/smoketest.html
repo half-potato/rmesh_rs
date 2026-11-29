@@ -225,9 +225,9 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED REJECTION: ' +
       if(viewer.importance_kept_count()>=initialKept) throw new Error('Importance threshold did not reduce retained tets');
       viewer.set_importance_threshold(0.01);
       const initialShell = viewer.shell_face_count();
-      viewer.set_shell_parameters(0.2,2);
+      viewer.set_shell_parameters(0.2,3);
       if(viewer.shell_face_count()===initialShell) throw new Error('Shell threshold did not rebuild geometry');
-      viewer.set_shell_parameters(0.1,2);
+      viewer.set_shell_parameters(0.1,3);
       if(viewer.shell_face_count()!==initialShell) throw new Error('Restoring shell settings changed face count');
       viewer.set_shell_entry(true); viewer.set_shell_cull(false,0.001); viewer.set_shell_only(true);
       viewer.render(); await device.queue.onSubmittedWorkDone();
@@ -275,7 +275,7 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED REJECTION: ' +
       const restoredError=difference(lit,await pixels());
       if(restoredError>0.001) throw new Error('Restoring the light changed the image: '+restoredError);
       const generation=viewer.bake_generation();
-      for(let i=0;i<10;i++) {
+      for(let i=0;i<64 && viewer.bake_generation()<=generation;i++) {
         viewer.set_light(0,original[0]+0.05*i,original[1],original[2],original[3]);
         viewer.render(); await device.queue.onSubmittedWorkDone();
       }
@@ -283,8 +283,13 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED REJECTION: ' +
       viewer.set_light(0,...original); await renderBake();
       const beforeTorch=viewer.primitive_count();
       const beforeTorchBake=viewer.bake_generation();
+      const defaultTorchIntensity = viewer.torch_intensity();
+      if(defaultTorchIntensity < 0.1 || defaultTorchIntensity > 1.0) throw new Error('Torch intensity out of [0.1, 1.0] range: '+defaultTorchIntensity);
+      viewer.set_torch_intensity(0.6);
+      if(Math.abs(viewer.torch_intensity()-0.6)>1e-4) throw new Error('set_torch_intensity did not update');
+      viewer.set_torch_intensity(defaultTorchIntensity);
       viewer.shoot_torch();
-      for(let i=0;i<10;i++) { viewer.render(); await device.queue.onSubmittedWorkDone(); }
+      for(let i=0;i<64 && viewer.bake_generation()<=beforeTorchBake;i++) { viewer.render(); await device.queue.onSubmittedWorkDone(); }
       if(viewer.primitive_count()<=beforeTorch || viewer.bake_generation()<=beforeTorchBake) throw new Error('Torch did not update lighting');
       viewer.clear_torches(); await renderBake();
       if(viewer.primitive_count()!==beforeTorch) throw new Error('Torch light was not removed');

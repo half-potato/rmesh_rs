@@ -161,7 +161,13 @@ impl CpuSorter {
             let depth = (cam_pos - v0)
                 .dot(cam_pos + v0 - 2.0 * center)
                 .clamp(-1e20, 1e20);
-            let key = !depth.to_bits();
+            let depth_bits = depth.to_bits();
+            let key = !(depth_bits
+                ^ if (depth_bits & 0x8000_0000) != 0 {
+                    0xFFFF_FFFF
+                } else {
+                    0x8000_0000
+                });
 
             // Pack key in high bits, tet_id in low bits — std `sort_unstable`
             // (pdqsort) sorts u64 ascending = sorts by key with tet_id as
@@ -197,5 +203,31 @@ mod tests {
         sorter.preserve_subpixel = true;
         assert_eq!(run(&mut sorter), 1);
         assert_eq!(sorter.sorted_indices, [0]);
+    }
+
+    #[test]
+    fn negative_power_distances_sort_in_front_of_positive() {
+        // Two visible tets: tet 0 has a huge circumsphere containing the camera (negative power),
+        // tet 1 has a positive power distance farther away. Back-to-front order must draw tet 1 first.
+        let vertices = [
+            -0.5, -0.5, 0.5,  0.5, -0.5, 0.5,  0.0, 0.5, 0.5,  0.0, 0.0, 0.6,
+            -0.5, -0.5, 0.8,  0.5, -0.5, 0.8,  0.0, 0.5, 0.8,  0.0, 0.0, 0.9,
+        ];
+        let indices = [0, 1, 2, 3, 4, 5, 6, 7];
+        // Tet 0 circumsphere centered at (0,0,0.5) has v0=(-0.5,-0.5,0.5) so R^2 = 0.5 > |cam-c|^2 = 0.25 -> power = -0.25 < 0.
+        // Tet 1 circumsphere centered at (0,0,0.85) has v0=(-0.5,-0.5,0.8) so R^2 = 0.5025 < |cam-c|^2 = 0.7225 -> power = +0.22 > 0.
+        let circumdata = [0.0, 0.0, 0.5, 0.71, 0.0, 0.0, 0.85, 0.71];
+        let mut sorter = CpuSorter::new(2);
+        let n = sorter.cull_and_sort_projected(
+            &vertices,
+            &indices,
+            &circumdata,
+            Vec3::ZERO,
+            Mat4::IDENTITY,
+            None,
+            [64, 64],
+        );
+        assert_eq!(n, 2);
+        assert_eq!(sorter.sorted_indices, [1, 0]);
     }
 }

@@ -322,7 +322,7 @@ fn main(
 
     if gtid < RADIX && laneIdx != 0u {
         let v = g_d[gtid];
-        let prev = subgroupShuffle(g_d[gtid - 1u], 1u);
+        let prev = g_d[gtid & ~(laneCount - 1u)];
         g_d[gtid] = v + prev;
     }
     workgroupBarrier();

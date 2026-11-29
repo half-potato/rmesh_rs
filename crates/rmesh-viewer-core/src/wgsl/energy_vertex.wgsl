@@ -29,6 +29,8 @@ struct Material { albedo:vec3f,roughness:f32,f0:vec3f,retro:f32 }
 // 1 vec4u per vertex: (f32(power0.r), f32(power0.g), f32(power0.b), lit_count | (li0 << 5) | (u16unorm(ci0) << 16))
 @group(0) @binding(16) var<storage,read_write> vertex_light_rw:array<vec4u>;
 @group(0) @binding(21) var<storage,read> vertex_light:array<vec4u>;
+// Per-vertex packed (nx, ny, nz, vis0) as 4x f16 for selective forward Phong in energy_interval_ft.
+@group(0) @binding(22) var<storage,read_write> vertex_phong_rw:array<vec2u>;
 
 // De-interleaved per-vertex view cache (`2 * vertex_count` vec4u):
 //   Hot region [0..vertex_count): 16 bytes/vertex:
@@ -96,11 +98,13 @@ fn energy_alloc_fb(r:f32,c:f32,f0:vec3f,fb:vec3f)->EnergyAllocation {
 fn prepare_vertex_lights(@builtin(global_invocation_id) id:vec3u){
     let i=id.x+id.y*65535u*64u;if(i>=frame.counts.x){return;}
     let n_lights=snapshot.lights;
+    let p=position(i);let n=vertex_normal(i);
+    let vis0=select(0.0, transport[16u*i], n_lights>0u);
+    vertex_phong_rw[i]=vec2u(pack2x16float(n.xy), pack2x16float(vec2f(n.z, vis0)));
     if(n_lights==0u){
         vertex_light_rw[i]=vec4u(0u);
         return;
     }
-    let p=position(i);let n=vertex_normal(i);
     let tbase=16u*i;
     var lit_count=0u;
     var li0=0u;
@@ -131,24 +135,34 @@ fn prepare_vertex_lights(@builtin(global_invocation_id) id:vec3u){
     );
 }
 
-// Stage 1b (linear coalesced over cells, skips untouched cells via 407 KB cell_seen bitset).
+// Stage 1b (linear coalesced over all cells): view-independent baked diffuse per cell,
+// shared by reflection probe capture and the energy density shell (so exit shell faces
+// never turn black when dot(n, v) <= 0).
 @compute @workgroup_size(64)
 fn bake_diffuse(@builtin(global_invocation_id) id:vec3u){
     let cell=id.x+id.y*65535u*64u;if(cell>=frame.counts.y){return;}
-    if((cell_seen[cell>>5u] & (1u<<(cell & 31u)))==0u){return;}
     let n_lights=snapshot.lights;
     if(n_lights==0u){
+        diffuse[cell]=vec2u(0u,0u);
+        return;
+    }
+    let ids=indices[cell];
+    let vl0=vertex_light[ids.x];
+    let vl1=vertex_light[ids.y];
+    let vl2=vertex_light[ids.z];
+    let vl3=vertex_light[ids.w];
+    if(((vl0.w | vl1.w | vl2.w | vl3.w) & 0x1fu)==0u){
         diffuse[cell]=vec2u(0u,0u);
         return;
     }
     let m=unpack_material(cell_materials[cell]);
     let fb=m.f0+(1.0-m.f0)/21.0;
     let diff_scale=(1.0-m.retro)*m.albedo*0.25;
-    let ids=indices[cell];
+    let vls=array<vec4u,4>(vl0,vl1,vl2,vl3);
     var value=vec3f(0.0);
     for(var k=0u;k<4u;k++){
         let i=ids[k];
-        let vl=vertex_light[i];
+        let vl=vls[k];
         let lit_count=vl.w & 0x1fu;
         if(lit_count==0u){continue;}
         if(lit_count==1u){
@@ -187,13 +201,17 @@ fn bake_diffuse(@builtin(global_invocation_id) id:vec3u){
 fn prepare_vertex_view(@builtin(global_invocation_id) id:vec3u){
     let vcount=frame.counts.x;
     let i=id.x+id.y*65535u*64u;if(i>=vcount){return;}
-    let p=position(i);let n=vertex_normal(i);
+    let p=position(i);let n_raw=vertex_normal(i);
     let v=energy_unit(frame.eye.xyz-p);
-    let co=dot(n,v);
-    if(co<=0.0){
+    let co_raw=dot(n_raw,v);
+    if(co_raw<=-0.65){
         vertex_view_rw[i]=vec4u(0u);
         return;
     }
+    // Bend grazing normals slightly into the view-facing hemisphere so coarse curved
+    // geometry (e.g. thin tubes) does not drop discontinuously to black at co == 0.
+    let n=select(n_raw, energy_unit(n_raw+(0.05-co_raw)*v), co_raw<0.05);
+    let co=max(dot(n,v),0.05);
 
     let vl=vertex_light[i];
     let lit_count=vl.w & 0x1fu;
@@ -362,6 +380,7 @@ fn shade_one_corner(
     comp_d:f32,
     comp_s:f32,
     comp_p:f32,
+    need_split:bool,
 )->CornerShade {
     let zero_c=CornerShade(vec2u(0u,0u),vec2u(0u,0u),vec2u(0u,0u));
     let v0=vertex_view[i];
@@ -457,11 +476,14 @@ fn shade_one_corner(
 
     let diff_unit=comp_d*direct_diffuse_unit;
     let spec_tot=comp_s*direct_specular+comp_p*probe_spec;
-    return CornerShade(
-        pack_rgb16(diff_unit*m.albedo+spec_tot),
-        pack_rgb16(diff_unit),
-        pack_rgb16(spec_tot),
-    );
+    let tot=pack_rgb16(diff_unit*m.albedo+spec_tot);
+    if(!need_split){
+        return CornerShade(tot,vec2u(0u,0u),vec2u(0u,0u));
+    }
+    // Selective forward Phong evaluates light 0 per-pixel; keep only probe specular
+    // in the split specular channel when n_lights == 1 so direct light 0 is not doubled.
+    let split_spec=select(spec_tot, comp_p*probe_spec, n_lights==1u);
+    return CornerShade(tot,pack_rgb16(diff_unit),pack_rgb16(split_spec));
 }
 
 // Stage 2b (per-cell, runs on camera or light change): scalarized 4-corner shading with
@@ -489,18 +511,35 @@ fn shade_corners(@builtin(global_invocation_id) id:vec3u){
     let comp_s=frame.components.y;
     let comp_p=frame.components.z;
 
-    let r0=shade_one_corner(ids.x,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p);
-    let r1=shade_one_corner(ids.y,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p);
-    let r2=shade_one_corner(ids.z,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p);
-    let r3=shade_one_corner(ids.w,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p);
-    radiance[2u*cell]=vec4u(r0.total,r1.total);
+    let has_ft=frame.influence.w>0.5;
+    var ft_desc=0u;
+    if(has_ft){
+        ft_desc=cell_materials[tcount+(cell>>2u)][cell&3u];
+    }
+    let ft_mask=ft_desc>>24u;
+    let ft_slot=ft_desc & 0x00ffffffu;
+    let need_split=ft_mask!=0u;
+
+    let r0=shade_one_corner(ids.x,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p,need_split);
+    let r1=shade_one_corner(ids.y,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p,need_split);
+    let r2=shade_one_corner(ids.z,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p,need_split);
+    let r3=shade_one_corner(ids.w,vcount,n_lights,m,one_minus_retro,fb,a2,one_minus_a2,mip_lo,mip_hi,mip_f,comp_d,comp_s,comp_p,need_split);
+    // Tag the unused upper 16 bits of corners 0 and 1 (bits 0..13 only so f16 exponent never
+    // reaches NaN/Inf in any consumer calling unpack2x16float(p.y).x):
+    //   corner 0 .y >> 16 : ft_mask (bits 0..3) | (ft_slot & 0x3ff) << 4  (14 bits total)
+    //   corner 1 .y >> 16 : ft_slot >> 10                                  (14 bits total)
+    let tag0=ft_mask | ((ft_slot & 0x3ffu)<<4u);
+    let tag1=ft_slot>>10u;
+    let r0_tot=vec2u(r0.total.x,(r0.total.y & 0xffffu) | (tag0<<16u));
+    let r1_tot=vec2u(r1.total.x,(r1.total.y & 0xffffu) | (tag1<<16u));
+    radiance[2u*cell]=vec4u(r0_tot,r1_tot);
     radiance[2u*cell+1u]=vec4u(r2.total,r3.total);
-    if(frame.influence.w>0.5){
-        let d_off=2u*tcount+2u*cell;
-        let s_off=4u*tcount+2u*cell;
-        radiance[d_off]=vec4u(r0.diff,r1.diff);
-        radiance[d_off+1u]=vec4u(r2.diff,r3.diff);
-        radiance[s_off]=vec4u(r0.spec,r1.spec);
-        radiance[s_off+1u]=vec4u(r2.spec,r3.spec);
+    if(need_split){
+        // Interleaved 64-byte contiguous cache-line block per textured tet: [d01, d23, s01, s23].
+        let base=2u*tcount+4u*ft_slot;
+        radiance[base]=vec4u(r0.diff,r1.diff);
+        radiance[base+1u]=vec4u(r2.diff,r3.diff);
+        radiance[base+2u]=vec4u(r0.spec,r1.spec);
+        radiance[base+3u]=vec4u(r2.spec,r3.spec);
     }
 }
