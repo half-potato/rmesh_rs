@@ -167,9 +167,9 @@ async fn gpu_compute_interval_render_scene_async(
     // Sort infrastructure
     let n_pow2 = scene.tet_count.next_power_of_two();
     let sort_pipelines =
-        rmesh_sort::RadixSortPipelines::new(&device, 1, rmesh_sort::SortBackend::Drs);
+        rmesh_sort::RadixSortPipelines::new(&device, 1, rmesh_sort::SortBackend::Basic);
     let sort_state =
-        rmesh_sort::RadixSortState::new(&device, n_pow2, 32, 1, rmesh_sort::SortBackend::Drs);
+        rmesh_sort::RadixSortState::new(&device, n_pow2, 32, 1, rmesh_sort::SortBackend::Basic);
     sort_state.upload_configs(&queue);
 
     // Bind groups

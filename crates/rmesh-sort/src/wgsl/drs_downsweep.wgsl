@@ -29,7 +29,7 @@ struct Config {
 @group(0) @binding(5) var<storage, read> b_globalHist: array<u32>;
 @group(0) @binding(6) var<storage, read> b_passHist: array<u32>;
 
-var<workgroup> g_d: array<u32, 4096>;
+var<workgroup> g_d: array<atomic<u32>, 4096>;
 var<private> subgroup_size_p: u32;
 var<private> subgroup_invocation_id_p: u32;
 
@@ -102,10 +102,9 @@ fn rank_key32(digit: u32, waveHistBase: u32, laneIdx: u32, peerMask: u32) -> u32
     if subgroupAll(digit == firstDigit) {
         var preIncr = 0u;
         if laneIdx == 0u {
-            preIncr = g_d[histIdx];
-            g_d[histIdx] = preIncr + 32u;
+            preIncr = atomicAdd(&g_d[histIdx], 32u);
         }
-        return subgroupBroadcastFirst(preIncr) + laneIdx;
+        return subgroupShuffle(preIncr, 0u) + laneIdx;
     } else {
         let t0 = (digit & 1u) != 0u;
         var wf = select(0xffffffffu, 0u, t0) ^ subgroupBallot(t0).x;
@@ -129,8 +128,7 @@ fn rank_key32(digit: u32, waveHistBase: u32, laneIdx: u32, peerMask: u32) -> u32
 
         var preIncr = 0u;
         if peerBits == 0u {
-            preIncr = g_d[histIdx];
-            g_d[histIdx] = preIncr + totalBits;
+            preIncr = atomicAdd(&g_d[histIdx], totalBits);
         }
         return subgroupShuffle(preIncr, lowestPeer) + peerBits;
     }
@@ -155,8 +153,7 @@ fn rank_key_generic(digit: u32, waveHistBase: u32, initMask: u32) -> u32 {
 
     var preIncr = 0u;
     if peerBits == 0u {
-        preIncr = g_d[histIdx];
-        g_d[histIdx] = preIncr + totalBits;
+        preIncr = atomicAdd(&g_d[histIdx], totalBits);
     }
     return subgroupShuffle(preIncr, lowestPeer) + peerBits;
 }
@@ -179,9 +176,9 @@ fn load_other_word(t: u32, numKeys: u32, ow: u32) -> u32 {
 }
 
 fn scatter_key_dev(t: u32, shift: u32, sw: u32) -> u32 {
-    let key = g_d[t];
+    let key = atomicLoad(&g_d[t]);
     let d = (key >> shift) & RADIX_MASK;
-    let dst = g_d[d + PART_SIZE] + t;
+    let dst = atomicLoad(&g_d[d + PART_SIZE]) + t;
     if KEY_STRIDE > 1u {
         b_alt[dst * KEY_STRIDE + sw] = key;
     } else {

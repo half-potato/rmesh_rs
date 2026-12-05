@@ -860,6 +860,7 @@ impl LightBake {
     /// View-independent per-cell baked diffuse buffer (packed f16x3 `vec2u` per tet)
     /// for shading the energy density shell without view-angle backface blackouts.
     pub fn energy_shell_color_buffer(&self) -> Option<&wgpu::Buffer> { self.forward.as_ref().map(|f| &f.diffuse_buf) }
+    pub fn debug_transport_buffer(&self) -> &wgpu::Buffer { &self.inner.published_transport }
     pub fn configure_interval(&self, device: &wgpu::Device,
         pipelines: &mut rmesh_render::ComputeIntervalPipelines) {
         if let Some(forward)=&self.forward {forward.configure(device,pipelines);return;}
