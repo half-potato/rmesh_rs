@@ -183,3 +183,78 @@ fn cache_visibility(@builtin(global_invocation_id) id:vec3u){
     }
     weights[5u*i+j]=weight;
 }
+
+@group(0) @binding(13) var<storage,read> sky_vertex_normals:array<f32>;
+@group(0) @binding(14) var<storage,read_write> sky_ao_rw:array<vec2u>;
+
+// One-time per-vertex hemispherical sky visibility + bent normal (16 cosine-weighted rays).
+// Packed as 4x f16: (bent_dir.x, bent_dir.y, bent_dir.z, sky_vis) so real-time HDRI yaw
+// rotation produces directional soft shadows with zero re-baking.
+@compute @workgroup_size(64)
+fn bake_sky_visibility(@builtin(global_invocation_id) id:vec3u){
+    let work=id.x+id.y*65535u*64u;if(work>=frame.counts.x){return;}
+    let sample_meta=vertex_meta[work];
+    let i=sample_meta.z;
+    let raw_n=vec3f(sky_vertex_normals[3u*i],sky_vertex_normals[3u*i+1u],sky_vertex_normals[3u*i+2u]);
+    let n_len=length(raw_n);
+    if(n_len<1e-8){
+        sky_ao_rw[i]=vec2u(pack2x16float(vec2f(0.0,0.0)),pack2x16float(vec2f(-1.0,1.0)));
+        return;
+    }
+    let n=-raw_n/n_len;
+    let up=select(vec3f(0.0,0.0,1.0),vec3f(1.0,0.0,0.0),abs(n.z)>0.999);
+    let tangent=normalize(cross(up,n));
+    let bitangent=cross(n,tangent);
+
+    let vpos=vertex(i);
+    let anchor=sample_meta.x;
+    var p=vpos;
+    var start_cell=-1;
+    if(anchor!=0xffffffffu){
+        let tv=tet(anchor);
+        let center=(tv[0]+tv[1]+tv[2]+tv[3])*0.25;
+        p=mix(vpos,center,0.0001);
+        start_cell=i32(anchor);
+    }
+
+    let h_u=(i*1664525u+1013904223u);
+    let rot=f32(h_u & 0xffffu)*(6.28318530718/65536.0);
+    // Tight local contact-AO radius with quadratic distance falloff so nearby crevices cast
+    // crisp grounding shadows while indoor walls/ceilings never darken interior HDRI relighting.
+    let ao_radius=min(frame.eye.w, clamp(frame.influence.x*0.07, 0.25, 0.75));
+    let ao_bias=max(frame.probe.w*200.0, ao_radius*0.02);
+    var vis_sum=0.0;
+    var bent_sum=vec3f(0.0);
+    const N_SKY:u32=16u;
+    for(var s=0u;s<N_SKY;s++){
+        let u=(f32(s)+0.5)/f32(N_SKY);
+        let v=f32(reverseBits(s))*2.3283064365386963e-10;
+        let phi=6.28318530718*v+rot;
+        let ct=sqrt(max(1.0-u,0.0));
+        let st=sqrt(max(u,0.0));
+        let dir=normalize(tangent*(cos(phi)*st)+bitangent*(sin(phi)*st)+n*ct);
+        var tau=0.0;var t=0.0;var cell=start_cell;
+        for(var step=0u;step<128u;step++){
+            let seg=segment(p,dir,t,ao_radius,cell);
+            if(seg.cell>=0 && u32(seg.cell)<frame.counts.y){
+                let t0=max(t,ao_bias);
+                let dt=max(seg.end-t0,0.0);
+                if(dt>0.0){
+                    let mid=0.5*(t0+seg.end);
+                    let u_f=max(1.0-mid/ao_radius,0.0);
+                    let falloff=u_f*u_f;
+                    tau+=max(density[u32(seg.cell)],0.0)*dt*falloff;
+                }
+            }
+            if(!seg.hit || seg.end>=ao_radius || tau>=12.0){break;}
+            t=seg.end;cell=seg.next;
+        }
+        let trans=select(0.0,exp(-tau),tau<12.0);
+        vis_sum+=trans;
+        bent_sum+=dir*trans;
+    }
+    let sky_vis=clamp(0.22+0.78*(vis_sum/f32(N_SKY)),0.0,1.0);
+    let bent_len=length(bent_sum);
+    let bent=select(n,bent_sum/max(bent_len,1e-8),bent_len>1e-5);
+    sky_ao_rw[i]=vec2u(pack2x16float(bent.xy),pack2x16float(vec2f(bent.z,sky_vis)));
+}

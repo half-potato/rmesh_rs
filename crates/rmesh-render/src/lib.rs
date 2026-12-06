@@ -68,6 +68,7 @@ static FORWARD_FRAGMENT_WGSL: rmesh_util::HotShader =
 static TEX_TO_BUFFER_WGSL: rmesh_util::HotShader =
     rmesh_util::hot_shader!("wgsl/tex_to_buffer.wgsl");
 static BLIT_WGSL: rmesh_util::HotShader = rmesh_util::hot_shader!("wgsl/blit.wgsl");
+static BLIT_SKYBOX_WGSL: rmesh_util::HotShader = rmesh_util::hot_shader!("wgsl/blit_skybox.wgsl");
 static FORWARD_MESH_WGSL: rmesh_util::HotShader = rmesh_util::hot_shader!("wgsl/forward_mesh.wgsl");
 static INDIRECT_CONVERT_WGSL: rmesh_util::HotShader =
     rmesh_util::hot_shader!("wgsl/indirect_convert.wgsl");
@@ -3867,6 +3868,183 @@ impl BlitPipeline {
             sampler,
         }
     }
+}
+
+/// Camera uniforms for single-pass HDRI skybox compositing inside `SkyboxBlitPipeline`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkyboxBlitUniform {
+    pub c2w_col0: [f32; 4],
+    pub c2w_col1: [f32; 4],
+    pub c2w_col2: [f32; 4],
+    pub intrinsics: [f32; 4],
+    pub screen: [f32; 4],
+}
+
+/// Fullscreen blit pipeline that composites an HDRI cubemap skybox behind `(1 - alpha)`
+/// in the same pass as linear → sRGB present (zero MRTs, zero extra render passes).
+pub struct SkyboxBlitPipeline {
+    pub pipeline: wgpu::RenderPipeline,
+    pub bind_group_layout: wgpu::BindGroupLayout,
+    pub sampler: wgpu::Sampler,
+}
+
+impl SkyboxBlitPipeline {
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit_skybox.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_SKYBOX_WGSL.as_str().into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit_skybox_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit_skybox_pl"),
+            bind_group_layouts: &[&bind_group_layout],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit_skybox_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("blit_skybox_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+        }
+    }
+}
+
+pub fn create_skybox_blit_bind_group(
+    device: &wgpu::Device,
+    blit: &SkyboxBlitPipeline,
+    src_view: &wgpu::TextureView,
+    env_cube_view: &wgpu::TextureView,
+    env_sampler: &wgpu::Sampler,
+    env_uniform_buf: &wgpu::Buffer,
+    sky_uniform_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("blit_skybox_bg"),
+        layout: &blit.bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&blit.sampler) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(env_cube_view) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(env_sampler) },
+            wgpu::BindGroupEntry { binding: 4, resource: env_uniform_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: sky_uniform_buf.as_entire_binding() },
+        ],
+    })
+}
+
+pub fn record_skybox_blit(
+    encoder: &mut wgpu::CommandEncoder,
+    blit: &SkyboxBlitPipeline,
+    bg: &wgpu::BindGroup,
+    target_view: &wgpu::TextureView,
+) {
+    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("blit_skybox"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target_view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: None,
+        ..Default::default()
+    });
+    rpass.set_pipeline(&blit.pipeline);
+    rpass.set_bind_group(0, bg, &[]);
+    rpass.draw(0..3, 0..1);
 }
 
 const BLIT_NF_WGSL: &str = "

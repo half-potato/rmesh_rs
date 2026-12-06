@@ -2,7 +2,8 @@
 
 use rmesh_compositor::record_primitive_pass;
 use rmesh_interact::{InteractContext, Primitive, PrimitiveKind};
-use rmesh_render::{record_blit, Uniforms};
+use rmesh_render::{record_blit, record_skybox_blit, SkyboxBlitUniform, Uniforms};
+use rmesh_viewer_core::hdri::{HdriPreset, HdriSettings};
 
 use crate::gpu_state::*;
 use crate::App;
@@ -447,6 +448,10 @@ impl App {
         let primitives_ref = &self.primitives;
         let mut quality_pick: Option<crate::QualityPreset> = None;
         let mut load_glb = false;
+        let hdri_initial: Option<HdriSettings> = gpu.light_bake.hdri_settings();
+        let mut hdri_edit: Option<HdriSettings> = hdri_initial;
+        let mut hdri_preset_pick: Option<HdriPreset> = None;
+        let mut load_hdri = false;
         // Animation playback state (read from scene, written back after egui)
         let mut anim_playing = self
             .animated_scene
@@ -694,8 +699,39 @@ impl App {
                 ui.add(egui::Slider::new(&mut flare_intensity, 0.1..=1.0).text("Torch Intensity"));
                 ui.separator();
                 ui.heading("Lighting");
-                if gpu.light_bake.ready() { ui.label("Baked · ambient off"); }
-                else { ui.add(egui::ProgressBar::new(gpu.light_bake.progress()).text("Baking lighting")); }
+                if gpu.light_bake.ready() {
+                    let hdri_on = hdri_edit.is_some_and(|h| h.active_intensity() > 0.0);
+                    ui.label(if hdri_on { "Baked · HDRI active" } else { "Baked · ambient off" });
+                } else {
+                    ui.add(egui::ProgressBar::new(gpu.light_bake.progress()).text("Baking lighting"));
+                }
+                if let Some(ref mut h) = hdri_edit {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("hdri_preset")
+                            .selected_text(h.preset.label())
+                            .show_ui(ui, |ui| {
+                                for p in [HdriPreset::Off, HdriPreset::Studio, HdriPreset::Overcast, HdriPreset::Sunset] {
+                                    if ui.selectable_label(h.preset == p, p.label()).clicked() && h.preset != p {
+                                        hdri_preset_pick = Some(p);
+                                        h.preset = p;
+                                        if p != HdriPreset::Off && h.intensity <= 0.0 {
+                                            h.intensity = 1.0;
+                                        }
+                                    }
+                                }
+                            });
+                        if ui.button("Load .hdr...").clicked() {
+                            load_hdri = true;
+                        }
+                    });
+                    if h.preset != HdriPreset::Off {
+                        ui.add(egui::Slider::new(&mut h.intensity, 0.0..=5.0).text("HDRI Intensity"));
+                        ui.add(egui::Slider::new(&mut h.yaw_deg, 0.0..=360.0).text("HDRI Yaw"));
+                        ui.add(egui::Slider::new(&mut h.ao_strength, 0.0..=1.0).text("Sky AO"));
+                        ui.checkbox(&mut h.show_skybox, "Show HDRI Skybox");
+                    }
+                    ui.separator();
+                }
                 for (i, is_flare, position, color, _) in &mut light_edits {
                     ui.label(&primitives_ref[*i].name);
                     ui.horizontal(|ui| {
@@ -1015,6 +1051,32 @@ impl App {
             self.animated_scene = None;
             gpu.primitive_geometry.set_custom_meshes(&gpu.device, &[]);
             gpu.material_registry.clear();
+        }
+
+        if let Some(preset) = hdri_preset_pick {
+            gpu.light_bake.set_hdri_preset(&gpu.device, &gpu.queue, preset);
+        }
+        if load_hdri {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Radiance HDR", &["hdr", "pic"])
+                .pick_file()
+            {
+                match std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| gpu.light_bake.load_hdri_bytes(&gpu.device, &gpu.queue, &b))
+                {
+                    Ok((hw, hh)) => {
+                        log::info!("Loaded HDRI {} ({hw}x{hh})", path.display());
+                        hdri_edit = gpu.light_bake.hdri_settings();
+                    }
+                    Err(e) => log::error!("Failed to load HDRI {}: {e}", path.display()),
+                }
+            }
+        }
+        if let (Some(init), Some(cur)) = (hdri_initial, hdri_edit) {
+            if cur != init {
+                gpu.light_bake.set_hdri_settings(&gpu.queue, cur);
+            }
         }
 
         // Handle .glb file load dialog
@@ -1594,6 +1656,17 @@ impl App {
                 &gpu.overdraw_target,
                 &view,
             );
+        } else if let Some(ref sky_bg) = gpu.skybox_blit_bg {
+            let sky_u = SkyboxBlitUniform {
+                c2w_col0: uniforms.c2w_col0,
+                c2w_col1: uniforms.c2w_col1,
+                c2w_col2: uniforms.c2w_col2,
+                intrinsics: uniforms.intrinsics,
+                screen: [w as f32, h as f32, 0.0, 0.0],
+            };
+            gpu.queue
+                .write_buffer(&gpu.skybox_blit_uniform, 0, bytemuck::bytes_of(&sky_u));
+            record_skybox_blit(&mut encoder, &gpu.skybox_blit_pipeline, sky_bg, &view);
         } else {
             record_blit(&mut encoder, &gpu.blit_pipeline, &gpu.blit_bg, &view);
         }

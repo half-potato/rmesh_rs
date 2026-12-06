@@ -7,7 +7,7 @@ use rmesh_compositor::{MaterialRegistry, PrimitiveGeometry, PrimitivePipeline, P
 use rmesh_pbd::{PbdPipelines, PbdSolver};
 use rmesh_render::{
     BlitPipeline, ComputeIntervalPipelines, ForwardPipelines, IntervalPipelines, MaterialBuffers,
-    MeshForwardPipelines, RenderTargets, SceneBuffers,
+    MeshForwardPipelines, RenderTargets, SceneBuffers, SkyboxBlitPipeline,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +80,9 @@ pub struct GpuState {
     pub surface_config: wgpu::SurfaceConfiguration,
     pub pipelines: ForwardPipelines,
     pub blit_pipeline: BlitPipeline,
+    pub skybox_blit_pipeline: SkyboxBlitPipeline,
+    pub skybox_blit_uniform: wgpu::Buffer,
+    pub skybox_blit_bg: Option<wgpu::BindGroup>,
     pub sort_pipelines: rmesh_sort::RadixSortPipelines,
     pub sort_state: rmesh_sort::RadixSortState,
     pub sort_state_16bit: rmesh_sort::RadixSortState,

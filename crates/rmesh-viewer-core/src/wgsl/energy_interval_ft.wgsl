@@ -1,12 +1,14 @@
 // Energy interval shading with sparse entry-face linear albedo textures +
-// selective single-RT forward Phong shading on textured / high-curvature tets.
+// selective single-RT forward Phong + zero-MRT per-pixel HDRI specular on textured,
+// curved, or glossy surface tets.
 //
-// Fast architecture:
-//   - Untextured low-curvature front-face tets: dense 2-vec4 vertex read, zero @group(1) reads,
-//     zero fragment storage loads, zero specular math.
-//   - Textured or high-curvature surface tets: interpolates vertex normals & light-0 visibility
-//     via perspective-correct barycentrics and evaluates the full energy closure per pixel into
-//     the single HDR render target (zero extra MRT writes).
+// Zero MRTs, zero extra render targets, zero extra storage buffers:
+//   - Untextured low-curvature matte tets: dense 2-vec4 vertex read, zero @group(1) reads,
+//     zero fragment storage loads, zero specular math (pure Gouraud fast path).
+//   - Textured, curved, or glossy surface tets: interpolates vertex normals, sky_vis, and
+//     light visibilities (0..3) via perspective-correct barycentrics and evaluates per-pixel
+//     direct GGX (1..4 lights) + per-pixel 8-mip prefiltered HDRI specular into the single
+//     HDR render target.
 
 struct Uniforms {
     vp_col0: vec4<f32>,
@@ -35,21 +37,25 @@ struct Uniforms {
 struct Lamp { position: vec4<f32>, color: vec4<f32>, direction: vec4<f32> };
 struct BakeSnapshot { offset: u32, count: u32, lights: u32, tet_count: u32, control: vec4<u32>, lamps: array<Lamp, 16> };
 struct Material { albedo: vec3<f32>, roughness: f32, f0: vec3<f32>, retro: f32 };
+struct EnvUniform { params0: vec4<f32>, params1: vec4<f32> };
 
 @group(0) @binding(0) var<storage, read> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> tet_data: array<vec4<f32>>;
 
-// Group 1: entry-face texture atlas + selective forward Phong data.
+// Group 1: entry-face texture atlas + selective forward Phong + HDRI environment cubemap.
 // Storage buffers per stage: vertex = 3 + 5 = 8 <= 8; fragment = 1 + 2 = 3 <= 8.
 @group(1) @binding(0) var<storage, read> ft_face_packed: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read> ft_charts: array<vec2<u32>>;
 @group(1) @binding(2) var<storage, read> ft_albedo: array<u32>;
 @group(1) @binding(3) var<uniform> ft_info: vec4<u32>; // .x = fallback_offset
 @group(1) @binding(4) var<storage, read> tet_indices: array<vec4<u32>>;
-@group(1) @binding(5) var<storage, read> vertex_phong: array<vec2<u32>>;
+@group(1) @binding(5) var<storage, read> vertex_phong: array<vec4<u32>>;
 @group(1) @binding(6) var<storage, read> cell_materials: array<vec4<u32>>;
 @group(1) @binding(7) var<uniform> snapshot: BakeSnapshot;
+@group(1) @binding(10) var env_cube: texture_cube<f32>;
+@group(1) @binding(11) var env_sampler: sampler;
+@group(1) @binding(12) var<uniform> env_params: EnvUniform;
 
 fn unpack_material_ft(packed: vec4<u32>) -> Material {
     let a = unpack2x16unorm(packed.x);
@@ -59,10 +65,20 @@ fn unpack_material_ft(packed: vec4<u32>) -> Material {
     return Material(vec3<f32>(a.x, a.y, b.x), b.y, vec3<f32>(c.x, c.y, d.x), d.y);
 }
 
-fn unpack_vphong(p: vec2<u32>) -> vec4<f32> {
+fn unpack_vphong_n(p: vec4<u32>) -> vec4<f32> {
     let xy = unpack2x16float(p.x);
     let zw = unpack2x16float(p.y);
     return vec4<f32>(xy.x, xy.y, zw.x, zw.y);
+}
+
+fn unpack_vphong_vis(p: vec4<u32>) -> vec4<f32> {
+    let xy = unpack2x16float(p.z);
+    let zw = unpack2x16float(p.w);
+    return vec4<f32>(xy.x, xy.y, zw.x, zw.y);
+}
+
+fn rotate_yaw_z_ft(d: vec3<f32>, cs: vec2<f32>) -> vec3<f32> {
+    return vec3<f32>(d.x * cs.x - d.y * cs.y, d.x * cs.y + d.y * cs.x, d.z);
 }
 
 struct EnergyIntervalFtVsOut {
@@ -75,13 +91,15 @@ struct EnergyIntervalFtVsOut {
     @location(4) s_back_b3: Color4,
     // (inv_w_min, density, coverage)
     @location(5) @interpolate(flat) params: vec3<f32>,
-    // chart_info.x == 0xffffffffu: untextured low-curvature tet (Gouraud fast path)
+    // chart_info.x == 0xffffffffu: untextured low-curvature matte tet (Gouraud fast path)
     // chart_info.x == 0xfffffffeu: constant/fallback rgb8 pre-fetched into chart_info.y
     // else: chart_info.x = site offset, chart_info.y = n | (c0<<16) | (c1<<18) | (c2<<20)
     @location(6) @interpolate(flat) chart_info: vec2<u32>,
-    // Perspective-weighted interpolated (nx, ny, nz, vis0) at the front entry point.
-    @location(7) n_vis: Color4,
+    // Perspective-weighted interpolated (nx, ny, nz, sky_vis) at the front entry point.
+    @location(7) n_sky: Color4,
     @location(8) @interpolate(flat) tet_id: u32,
+    // Perspective-weighted interpolated light visibilities (vis0, vis1, vis2, vis3).
+    @location(9) vis03: Color4,
 };
 
 @vertex
@@ -112,7 +130,8 @@ fn vs_energy(@builtin(vertex_index) vid: u32) -> EnergyIntervalFtVsOut {
         out.s_front_b2 = Color4(0.0);
         out.s_back_b3 = Color4(0.0);
         out.chart_info = vec2<u32>(0xffffffffu, 0u);
-        out.n_vis = Color4(0.0);
+        out.n_sky = Color4(0.0);
+        out.vis03 = Color4(0.0);
         return out;
     }
 
@@ -130,11 +149,22 @@ fn vs_energy(@builtin(vertex_index) vid: u32) -> EnergyIntervalFtVsOut {
     out.s_back_b3 = Color4(vec4<f32>(s1.y, s2.x, s2.y, b23.y));
 
     let ids = tet_indices[tet_id];
-    let nv = unpack_vphong(vertex_phong[ids.x]) * b01.x
-           + unpack_vphong(vertex_phong[ids.y]) * b01.y
-           + unpack_vphong(vertex_phong[ids.z]) * b23.x
-           + unpack_vphong(vertex_phong[ids.w]) * b23.y;
-    out.n_vis = Color4(nv);
+    let vp0 = vertex_phong[ids.x];
+    let vp1 = vertex_phong[ids.y];
+    let vp2 = vertex_phong[ids.z];
+    let vp3 = vertex_phong[ids.w];
+    out.n_sky = Color4(
+        unpack_vphong_n(vp0) * b01.x
+        + unpack_vphong_n(vp1) * b01.y
+        + unpack_vphong_n(vp2) * b23.x
+        + unpack_vphong_n(vp3) * b23.y
+    );
+    out.vis03 = Color4(
+        unpack_vphong_vis(vp0) * b01.x
+        + unpack_vphong_vis(vp1) * b01.y
+        + unpack_vphong_vis(vp2) * b23.x
+        + unpack_vphong_vis(vp3) * b23.y
+    );
 
     // Only fan corners 0..3 are provoking vertices of triangles 0..3.
     if (local_v < 4u) {
@@ -208,7 +238,7 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
     let w1 = ScalarF(1.0 - phi_val);
     let diff_int = max(d_back * w0 + d_front * w1, Color3(0.0));
 
-    // Fast path 1: untextured low-curvature tet — zero storage loads, pure Gouraud.
+    // Fast path 1: untextured low-curvature matte tet — zero storage loads, pure Gouraud.
     if (in.chart_info.x == 0xffffffffu) {
         return vec4<f32>(vec3<f32>(diff_int), alpha) * in.params.z;
     }
@@ -272,41 +302,82 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
                + unpack4x8unorm(ft_albedo[s2]).xyz * w.z;
     }
 
-    // Selective single-RT Forward Phong for 1-light scenes (multi-light falls back to Gouraud).
-    if (snapshot.lights == 1u) {
-        let vis = clamp(f32(in.n_vis.w) * f32(sf_f), 0.0, 1.0);
-        var direct = vec3<f32>(0.0);
-        if (vis > 0.0) {
-            let m = unpack_material_ft(cell_materials[in.tet_id]);
-            let c2w = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
-            let ray_world = c2w * vec3<f32>(ray_xy, 1.0);
-            let p = uniforms.cam_pos_pad.xyz + ray_world * z_f;
-            let v = -energy_unit(ray_world);
-            let n_raw = energy_unit(vec3<f32>(in.n_vis.xyz));
-            let co_raw = dot(n_raw, v);
-            let n = select(n_raw, energy_unit(n_raw + (0.05 - co_raw) * v), co_raw < 0.05);
+    let hdri_spec_scale = env_params.params0.x * env_params.params1.y;
+    let do_direct_px = snapshot.lights >= 1u && snapshot.lights <= 4u;
+    var direct = vec3<f32>(0.0);
+    var hdri_spec = vec3<f32>(0.0);
 
-            let lamp = snapshot.lamps[0];
-            let delta = lamp.position.xyz - p;
-            let dist2 = dot(delta, delta);
-            let inv_d = inverseSqrt(max(dist2, 1e-12));
-            let l = delta * inv_d;
-            var emission = 1.0;
-            if (lamp.position.w > 0.5) {
-                emission = smoothstep(
-                    lamp.direction.w,
-                    min(1.0, lamp.direction.w + 0.1),
-                    dot(-l, lamp.direction.xyz),
-                );
+    if (do_direct_px || hdri_spec_scale > 0.0) {
+        let m = unpack_material_ft(cell_materials[in.tet_id]);
+        let c2w = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
+        let ray_world = c2w * vec3<f32>(ray_xy, 1.0);
+        let p = uniforms.cam_pos_pad.xyz + ray_world * z_f;
+        let v = -energy_unit(ray_world);
+        let n_vec = vec3<f32>(in.n_sky.xyz);
+        let n_len = length(n_vec);
+        let n_raw = select(vec3<f32>(0.0, 0.0, 1.0), n_vec / n_len, n_len > 1e-5);
+        let co_raw = dot(n_raw, v);
+        // Smoothly attenuate back-facing / degenerate sliver tets so silhouette back-faces do not
+        // get bent to co=0.05 (87 deg grazing) and fire bright Fresnel speckles over dark surfaces.
+        let back_fade = select(0.0, smoothstep(-0.30, 0.05, co_raw), n_len > 1e-5);
+        let n = select(n_raw, energy_unit(n_raw + (0.05 - co_raw) * v), co_raw < 0.05);
+        let co = max(dot(n, v), 0.05);
+
+        if (do_direct_px && back_fade > 0.0) {
+            let vis_vec = vec4<f32>(in.vis03) * f32(sf_f);
+            for (var li = 0u; li < snapshot.lights; li++) {
+                let vis = clamp(vis_vec[li], 0.0, 1.0);
+                if (vis <= 0.0) {
+                    continue;
+                }
+                let lamp = snapshot.lamps[li];
+                let delta = lamp.position.xyz - p;
+                let dist2 = dot(delta, delta);
+                let inv_d = inverseSqrt(max(dist2, 1e-12));
+                let l = delta * inv_d;
+                var emission = 1.0;
+                if (lamp.position.w > 0.5) {
+                    emission = smoothstep(
+                        lamp.direction.w,
+                        min(1.0, lamp.direction.w + 0.1),
+                        dot(-l, lamp.direction.xyz),
+                    );
+                }
+                let power = lamp.color.rgb * (lamp.color.w * emission * vis / max(dist2, 1e-6));
+                direct += energy_source(n, l, v, m.roughness, m.f0, albedo, m.retro) * power;
             }
-            let power = lamp.color.rgb * (lamp.color.w * emission * vis / max(dist2, 1e-6));
-            direct = energy_source(n, l, v, m.roughness, m.f0, albedo, m.retro) * power;
+            direct *= back_fade;
         }
-        let rgb = direct * alpha + vec3<f32>(spec_int);
-        return vec4<f32>(rgb, alpha) * in.params.z;
+
+        if (hdri_spec_scale > 0.0 && back_fade > 0.0) {
+            let sky_vis = clamp(f32(in.n_sky.w) * f32(sf_f), 0.0, 1.0);
+            let ao_eff = mix(1.0, sky_vis, env_params.params1.z);
+            let spec_ao = clamp(
+                pow(co + ao_eff, exp2(-16.0 * m.roughness - 1.0)) - 1.0 + ao_eff,
+                0.0,
+                1.0,
+            );
+            let cs = env_params.params0.yz;
+            let max_mip = env_params.params0.w;
+            let r_dir = rotate_yaw_z_ft(reflect(-v, n), cs);
+            let n_dir = rotate_yaw_z_ft(n, cs);
+            // Inverse of quadratic prefilter roughness mapping r = 0.04 + 0.96 * (mip / max_mip)^2
+            let lod = sqrt(clamp((m.roughness - 0.04) / 0.96, 0.0, 1.0)) * max_mip;
+            let env_spec = textureSampleLevel(env_cube, env_sampler, r_dir, lod).rgb;
+            let env_broad = textureSampleLevel(env_cube, env_sampler, n_dir, max_mip).rgb;
+            let eo_lut = energy_lookup(m.roughness, co);
+            let fb = m.f0 + (1.0 - m.f0) / 21.0;
+            let C_o = fb * fb * eo_lut.z / max(1.0 - fb * (1.0 - eo_lut.z), vec3<f32>(1e-6));
+            hdri_spec = (1.0 - m.retro)
+                * ((m.f0 * eo_lut.x + (1.0 - m.f0) * eo_lut.y) * env_spec
+                   + C_o * (1.0 - eo_lut.x) * env_broad)
+                * (hdri_spec_scale * spec_ao * back_fade);
+        }
     }
 
-    let rgb = vec3<f32>(diff_int) * albedo + vec3<f32>(spec_int);
+    // diff_int carries HDRI diffuse (when lights <= 4) or direct+HDRI diffuse (when lights > 4).
+    // spec_int carries probe specular (when lights <= 4) or direct+probe specular (when lights > 4).
+    let rgb = vec3<f32>(diff_int) * albedo + (direct + hdri_spec) * alpha + vec3<f32>(spec_int);
     return vec4<f32>(rgb, alpha) * in.params.z;
 }
 

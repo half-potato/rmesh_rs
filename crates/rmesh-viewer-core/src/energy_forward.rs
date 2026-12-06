@@ -209,16 +209,18 @@ pub struct EnergyForward {
     capture_cache: Pass,
     capture: Pass,
     visibility: Pass,
+    sky_visibility: Pass,
     visibility_ready: bool,
     filters: Vec<Pass>,
     prep_view: Pass,
     shade: Pass,
-    last: Option<([f32; 3], u64)>,
+    last: Option<([f32; 3], u64, u64)>,
     // Keep available for GPU regression readback.
     #[allow(dead_code)] // Used by GPU regression readback.
     pub(crate) radiance: wgpu::Buffer,
     pub(crate) diffuse_buf: wgpu::Buffer,
     pub(crate) probe_raw: wgpu::Texture,
+    pub(crate) hdri: crate::hdri::HdriEnvironment,
     face_tex: Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
     filtered_lut: bool,
     #[cfg(test)]
@@ -304,20 +306,31 @@ impl EnergyForward {
                     | (u32::from(fids[1] >= 0) << 1)
                     | (u32::from(fids[2] >= 0) << 2)
                     | (u32::from(fids[3] >= 0) << 3);
-                if nibble == 0 && scene.densities[t] > 0.1 {
-                    let ids = &scene.indices[4 * t..4 * t + 4];
-                    let n0 = vnorm(ids[0]);
-                    let n1 = vnorm(ids[1]);
-                    let n2 = vnorm(ids[2]);
-                    let n3 = vnorm(ids[3]);
-                    let min_dot = n0.dot(n1)
-                        .min(n0.dot(n2))
-                        .min(n0.dot(n3))
-                        .min(n1.dot(n2))
-                        .min(n1.dot(n3))
-                        .min(n2.dot(n3));
-                    if min_dot < 0.97 {
+                // Any tet that already carries an entry-face texture on 1..3 faces is a hero
+                // surface tet and already has a split-radiance slot; promote all 4 faces so
+                // oblique/curved views never drop untextured side faces onto blurry Gouraud.
+                if nibble != 0 {
+                    nibble = 0xf;
+                } else if scene.densities[t] > 0.1 {
+                    let mat = &pbr.energy_material[5 * t..5 * t + 5];
+                    let is_glossy = mat[0] < 0.70 || mat[1].max(mat[2]).max(mat[3]) > 0.06;
+                    if is_glossy {
                         nibble = 0xf;
+                    } else {
+                        let ids = &scene.indices[4 * t..4 * t + 4];
+                        let n0 = vnorm(ids[0]);
+                        let n1 = vnorm(ids[1]);
+                        let n2 = vnorm(ids[2]);
+                        let n3 = vnorm(ids[3]);
+                        let min_dot = n0.dot(n1)
+                            .min(n0.dot(n2))
+                            .min(n0.dot(n3))
+                            .min(n1.dot(n2))
+                            .min(n1.dot(n3))
+                            .min(n2.dot(n3));
+                        if min_dot < 0.985 {
+                            nibble = 0xf;
+                        }
                     }
                 }
                 if nibble != 0 {
@@ -353,9 +366,15 @@ impl EnergyForward {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let hdri = crate::hdri::HdriEnvironment::new(device, queue);
         let vertex_phong = storage(
             device,
-            "per-vertex normal+vis0 for forward phong",
+            "per-vertex normal+sky_vis+vis0..3 for forward phong",
+            scene.vertex_count as u64 * 16,
+        );
+        let vertex_sky_ao = storage(
+            device,
+            "per-vertex bent normal + sky visibility",
             scene.vertex_count as u64 * 8,
         );
         let face_tex = pbr.face_textures.as_ref().map(|ft| {
@@ -484,6 +503,32 @@ impl EnergyForward {
                     count: None,
                 });
             }
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::Cube,
+                    multisampled: false,
+                },
+                count: None,
+            });
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 12,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("energy_face_textures_bgl"),
                 entries: &layout_entries,
@@ -505,6 +550,18 @@ impl EnergyForward {
                     resource: wgpu::BindingResource::Sampler(&energy_sampler),
                 });
             }
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(&hdri.env_cube_view),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::Sampler(&hdri.env_sampler),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 12,
+                resource: hdri.uniform_buf.as_entire_binding(),
+            });
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("energy_face_textures_bg"),
                 layout: &layout,
@@ -676,6 +733,7 @@ impl EnergyForward {
                 (5, snapshot.as_entire_binding()),
                 (16, vertex_light.as_entire_binding()),
                 (22, vertex_phong.as_entire_binding()),
+                (27, vertex_sky_ao.as_entire_binding()),
             ],
             vert_dispatch,
         );
@@ -690,6 +748,10 @@ impl EnergyForward {
             (11, cell_materials.as_entire_binding()),
             (12, buffers.indices.as_entire_binding()),
             (21, vertex_light.as_entire_binding()),
+            (23, hdri.uniform_buf.as_entire_binding()),
+            (25, wgpu::BindingResource::TextureView(&hdri.irradiance_cube_view)),
+            (26, wgpu::BindingResource::Sampler(&hdri.env_sampler)),
+            (27, vertex_sky_ao.as_entire_binding()),
         ];
         if filtered_lut {
             diffuse_res.push((14, wgpu::BindingResource::Sampler(&energy_sampler)));
@@ -716,6 +778,11 @@ impl EnergyForward {
                 (17, vertex_view.as_entire_binding()),
                 (19, vertex_probe.as_entire_binding()),
                 (21, vertex_light.as_entire_binding()),
+                (23, hdri.uniform_buf.as_entire_binding()),
+                (24, wgpu::BindingResource::TextureView(&hdri.env_cube_view)),
+                (25, wgpu::BindingResource::TextureView(&hdri.irradiance_cube_view)),
+                (26, wgpu::BindingResource::Sampler(&hdri.env_sampler)),
+                (27, vertex_sky_ao.as_entire_binding()),
             ],
             vert_dispatch,
         );
@@ -800,6 +867,23 @@ impl EnergyForward {
             ],
             dispatch,
         );
+        let sky_visibility = make_pass(
+            device,
+            &source,
+            "bake_sky_visibility",
+            &[
+                (0, frame.as_entire_binding()),
+                (1, buffers.vertices.as_entire_binding()),
+                (2, trace_indices_buf.as_entire_binding()),
+                (3, buffers.densities.as_entire_binding()),
+                (4, neighbors.as_entire_binding()),
+                (6, shadow_geometry.as_entire_binding()),
+                (9, vertex_meta.as_entire_binding()),
+                (13, buffers.vertex_normals.as_entire_binding()),
+                (14, vertex_sky_ao.as_entire_binding()),
+            ],
+            vert_dispatch,
+        );
         let source = format!(
             "{}\n{}",
             include_str!("wgsl/probe_cube.wgsl"),
@@ -838,6 +922,7 @@ impl EnergyForward {
             capture_cache,
             capture,
             visibility: visibility_pass,
+            sky_visibility,
             visibility_ready: false,
             filters,
             prep_view,
@@ -846,6 +931,7 @@ impl EnergyForward {
             radiance,
             diffuse_buf: diffuse,
             probe_raw: raw,
+            hdri,
             face_tex,
             filtered_lut,
             #[cfg(test)]
@@ -889,13 +975,14 @@ impl EnergyForward {
         eye: [f32; 3],
         generation: u64,
     ) {
-        if self.last == Some((eye, generation)) {
+        let hdri_rev = self.hdri.revision;
+        if self.last == Some((eye, generation, hdri_rev)) {
             return;
         }
         self.frame_data.eye[..3].copy_from_slice(&eye);
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&self.frame_data));
         let need_vis = !self.visibility_ready;
-        let need_gen = self.last.is_none_or(|(_, g)| g != generation);
+        let need_gen = need_vis || self.last.is_none_or(|(_, g, h)| g != generation || h != hdri_rev);
         if need_vis {
             encoder.clear_buffer(&self.cell_seen, 0, None);
         }
@@ -906,6 +993,7 @@ impl EnergyForward {
             });
             if need_vis {
                 self.visibility.dispatch_into(&mut pass);
+                self.sky_visibility.dispatch_into(&mut pass);
                 self.capture_cache.dispatch_into(&mut pass);
                 self.visibility_ready = true;
             }
@@ -920,7 +1008,7 @@ impl EnergyForward {
             self.prep_view.dispatch_into(&mut pass);
             self.shade.dispatch_into(&mut pass);
         }
-        self.last = Some((eye, generation));
+        self.last = Some((eye, generation, hdri_rev));
     }
     pub fn invalidate(&mut self) {
         self.last = None;

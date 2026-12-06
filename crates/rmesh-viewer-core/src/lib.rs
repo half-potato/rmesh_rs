@@ -11,6 +11,6 @@ pub mod quality;
 
 
 pub mod energy;
-
+pub mod hdri;
 
 mod energy_forward;

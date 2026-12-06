@@ -870,6 +870,42 @@ impl LightBake {
     pub fn reflection_probe_positions(&self) -> Option<[[f32;3];5]> { self.forward.as_ref().map(|f| f.probe_positions()) }
     pub fn reflection_probe(&self) -> Option<&wgpu::Texture> { self.forward.as_ref().map(|f| &f.probe_raw) }
     pub fn uses_energy(&self)->bool {self.forward.is_some()}
+    pub fn hdri_settings(&self) -> Option<crate::hdri::HdriSettings> {
+        self.forward.as_ref().map(|f| f.hdri.settings)
+    }
+    pub fn set_hdri_preset(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset: crate::hdri::HdriPreset,
+    ) {
+        if let Some(forward) = &mut self.forward {
+            forward.hdri.set_preset(device, queue, preset);
+        }
+    }
+    pub fn load_hdri_bytes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bytes: &[u8],
+    ) -> Result<(u32, u32), String> {
+        let Some(forward) = &mut self.forward else {
+            return Err("HDRI requires an energy-material asset".into());
+        };
+        forward.hdri.load_hdr_bytes(device, queue, bytes)
+    }
+    pub fn set_hdri_settings(&mut self, queue: &wgpu::Queue, settings: crate::hdri::HdriSettings) {
+        if let Some(forward) = &mut self.forward {
+            forward.hdri.update_settings(queue, settings);
+        }
+    }
+    pub fn hdri_skybox_resources(
+        &self,
+    ) -> Option<(&wgpu::TextureView, &wgpu::Sampler, &wgpu::Buffer)> {
+        self.forward
+            .as_ref()
+            .map(|f| (&f.hdri.env_cube_view, &f.hdri.env_sampler, &f.hdri.uniform_buf))
+    }
     pub fn invalidate(&mut self) { self.inner.invalidate(); if let Some(forward)=&mut self.forward {forward.invalidate();} }
     pub fn ready(&self) -> bool { self.inner.ready() }
     pub fn progress(&self) -> f32 { self.inner.progress() }

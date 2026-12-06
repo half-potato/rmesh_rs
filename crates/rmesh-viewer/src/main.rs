@@ -42,9 +42,9 @@ use rmesh_render::{
     create_interval_render_bind_group_with_sort_values, create_mesh_render_bind_group,
     create_mesh_render_bind_group_with_sort_values, create_prepass_bind_group,
     create_quad_render_bind_group, create_render_bind_group,
-    create_render_bind_group_with_sort_values, BlitPipeline, ComputeIntervalPipelines,
-    ForwardPipelines, IntervalPipelines, MaterialBuffers, MeshForwardPipelines, RenderTargets,
-    SceneBuffers,
+    create_render_bind_group_with_sort_values, create_skybox_blit_bind_group, BlitPipeline,
+    ComputeIntervalPipelines, ForwardPipelines, IntervalPipelines, MaterialBuffers,
+    MeshForwardPipelines, RenderTargets, SceneBuffers, SkyboxBlitPipeline, SkyboxBlitUniform,
 };
 
 use rmesh_viewer_core::flare;
@@ -299,7 +299,11 @@ impl App {
         };
         let vis_words = ((scene.tet_count as usize + 31) / 32).max(1);
 
-        let initial_light = light_bake::default_light(&scene);
+        let initial_primitives = if env_flag("RMESH_NO_DEFAULT_LIGHTS", false) {
+            Vec::new()
+        } else {
+            vec![light_bake::default_light(&scene)]
+        };
         Self {
             window: None,
             gpu: None,
@@ -339,7 +343,7 @@ impl App {
             pbd_radius: 0.25,
             pbd_hover_vertex: None,
             pbd_vertex_max_density: None,
-            primitives: vec![initial_light],
+            primitives: initial_primitives,
             next_primitive_id: 1,
             anim_clock: AnimationClock::new(),
             animated_scene: None,
@@ -621,6 +625,13 @@ impl App {
         let t0 = std::time::Instant::now();
         let pipelines = ForwardPipelines::new(&device, gbuffer_formats);
         let blit_pipeline = BlitPipeline::new(&device, surface_format);
+        let skybox_blit_pipeline = SkyboxBlitPipeline::new(&device, surface_format);
+        let skybox_blit_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skybox_blit_uniform"),
+            size: std::mem::size_of::<SkyboxBlitUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let mesh_pipelines = if mesh_shader_supported {
             log::info!("Compiling mesh shader pipelines...");
             Some(MeshForwardPipelines::new(&device, gbuffer_formats))
@@ -868,6 +879,17 @@ impl App {
         let quad_render_bg = create_quad_render_bind_group(&device, &pipelines, &buffers);
 
         let blit_bg = create_blit_bind_group(&device, &blit_pipeline, &targets.color_view);
+        let skybox_blit_bg = light_bake.hdri_skybox_resources().map(|(cube, samp, env_u)| {
+            create_skybox_blit_bind_group(
+                &device,
+                &skybox_blit_pipeline,
+                &targets.color_view,
+                cube,
+                samp,
+                env_u,
+                &skybox_blit_uniform,
+            )
+        });
 
         // Primitive setup (depth used for hardware early-z culling in forward pass)
         let mut primitive_geometry = PrimitiveGeometry::new(&device);
@@ -1037,6 +1059,9 @@ impl App {
             surface_config,
             pipelines,
             blit_pipeline,
+            skybox_blit_pipeline,
+            skybox_blit_uniform,
+            skybox_blit_bg,
             sort_pipelines,
             sort_state,
             sort_state_16bit,
@@ -1206,6 +1231,17 @@ impl App {
             gpu.sh_degree = 0;
             gpu.light_bake = light_bake::LightBake::new(&gpu.device, &gpu.queue, &self.scene_data, &self.sh_coeffs, self.pbr_data.as_ref(), &gpu.buffers);
             gpu.light_bake.configure_interval(&gpu.device, &mut gpu.compute_interval_pipelines);
+            gpu.skybox_blit_bg = gpu.light_bake.hdri_skybox_resources().map(|(cube, samp, env_u)| {
+                create_skybox_blit_bind_group(
+                    &gpu.device,
+                    &gpu.skybox_blit_pipeline,
+                    &gpu.targets.color_view,
+                    cube,
+                    samp,
+                    env_u,
+                    &gpu.skybox_blit_uniform,
+                )
+            });
             self.shell_system
                 .seed_adjacency(&self.scene_data, gpu.light_bake.adjacency().to_vec());
 
@@ -1430,6 +1466,17 @@ impl App {
             // Recreate blit bind group since color_view changed
             gpu.blit_bg =
                 create_blit_bind_group(&gpu.device, &gpu.blit_pipeline, &gpu.targets.color_view);
+            gpu.skybox_blit_bg = gpu.light_bake.hdri_skybox_resources().map(|(cube, samp, env_u)| {
+                create_skybox_blit_bind_group(
+                    &gpu.device,
+                    &gpu.skybox_blit_pipeline,
+                    &gpu.targets.color_view,
+                    cube,
+                    samp,
+                    env_u,
+                    &gpu.skybox_blit_uniform,
+                )
+            });
 
             // Recreate primitive depth target
             gpu.primitive_targets =

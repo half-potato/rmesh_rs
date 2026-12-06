@@ -15,12 +15,12 @@ bytemuck = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
 web-time = { workspace = true }
+half = { workspace = true }
 
 rmesh-anim = { path = "../rmesh-anim" }
 
 [dev-dependencies]
 rmesh-sort = { path = "../rmesh-sort" }
-half = { workspace = true }
 pollster = { workspace = true }
 rmesh-util = { path = "../rmesh-util", features = ["test-util"] }
 
