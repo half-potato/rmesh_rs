@@ -71,6 +71,18 @@ pub struct MaterialBuffers {
 impl SceneBuffers {
     /// Upload scene geometry to GPU buffers.
     pub fn upload(device: &wgpu::Device, _queue: &wgpu::Queue, scene: &SceneData) -> Self {
+        Self::upload_with_active_cap(device, _queue, scene, scene.tet_count)
+    }
+
+    /// Upload scene geometry to GPU buffers, sizing dynamic per-frame sort and
+    /// interval buffers to `max_active_tets` (<= `scene.tet_count`) so
+    /// Progressive Delaunay LOD pools do not inflate peak VRAM.
+    pub fn upload_with_active_cap(
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        scene: &SceneData,
+        max_active_tets: u32,
+    ) -> Self {
         let storage_copy = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let trainable = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
@@ -101,7 +113,8 @@ impl SceneBuffers {
         });
 
         let m = scene.tet_count as u64;
-        let n_pow2 = (scene.tet_count as u64).next_power_of_two();
+        let m_active = (max_active_tets.clamp(1, scene.tet_count.max(1))) as u64;
+        let n_pow2 = m_active.next_power_of_two();
 
         let sort_keys = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sort_keys"),
@@ -165,35 +178,35 @@ impl SceneBuffers {
                 | wgpu::BufferUsages::COPY_DST,
         });
 
-        // Precomputed buffer: 10 × vec4<f32> = 160 bytes per tet
+        // Precomputed buffer: 10 × vec4<f32> = 160 bytes per active tet
         let precomputed = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("precomputed"),
-            size: m * 10 * 16, // 160 bytes per tet
+            size: m_active * 10 * 16, // 160 bytes per active tet
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
-        // Compute-interval vertex buffer: 5 verts × 4 vec4s × 16 bytes = 320 bytes/tet
+        // Compute-interval vertex buffer: 5 verts × 4 vec4s × 16 bytes = 320 bytes/active tet
         let interval_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("interval_vertex_buf"),
-            size: m * 5 * 4 * 16, // 5 verts × 4 vec4 × 16 bytes (pos+z, offsets, n_front, n_back)
+            size: m_active * 5 * 4 * 16, // 5 verts × 4 vec4 × 16 bytes (pos+z, offsets, n_front, n_back)
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
-        // Compute-interval per-tet flat data: 2 vec4 × 16 bytes = 32 bytes/tet
+        // Compute-interval per-tet flat data: 2 vec4 × 16 bytes = 32 bytes/active tet
         // Slot 0: (base_color.rgb, density), Slot 1: (tet_id, 0, 0, 0)
         let interval_tet_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("interval_tet_data_buf"),
-            size: m * 32,
+            size: m_active * 32,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
-        // Static fan index buffer: M × 12 u32s, created once (never written per frame).
+        // Static fan index buffer: M_active × 12 u32s, created once (never written per frame).
         // Fan pattern per tet i: (i*5+0,i*5+1,i*5+4), (i*5+1,i*5+2,i*5+4),
         //                        (i*5+2,i*5+3,i*5+4), (i*5+3,i*5+0,i*5+4)
-        let fan_indices: Vec<u32> = (0..m as u32)
+        let fan_indices: Vec<u32> = (0..m_active as u32)
             .flat_map(|i| {
                 let b = i * 5;
                 [
@@ -244,7 +257,7 @@ impl SceneBuffers {
         let tet_visibility = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tet_visibility"),
             contents: bytemuck::cast_slice(&vec![0xFFFF_FFFFu32; vis_words]),
-            usage: storage_copy,
+            usage: storage_copy | wgpu::BufferUsages::COPY_SRC,
         });
 
         Self {

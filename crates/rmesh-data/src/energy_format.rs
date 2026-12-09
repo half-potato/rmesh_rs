@@ -11,6 +11,7 @@ pub struct EnergyData {
     pub min_t: f32,
     pub empty_indices: Vec<u32>,
     pub face_textures: Option<crate::FaceTextureData>,
+    pub lod: Option<crate::LodData>,
 }
 struct Section<'a> {
     dtype: u32,
@@ -253,15 +254,126 @@ pub fn parse(data: &[u8], offset: usize, nv: usize, nt: usize) -> Result<Option<
                 .context("ft_charts site range overflow")?;
             ensure!(end <= num_sites, "ft_charts site range exceeds ft_albedo");
         }
-        let albedo_rgb8: Vec<u32> = s_alb
+        let mut albedo_rgb8: Vec<u32> = s_alb
             .bytes
             .chunks_exact(3)
             .map(|rgb| (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16))
             .collect();
+        let material_f0_retro8 = if let Some(s_mat) = sections.get("ft_material") {
+            ensure!(
+                s_mat.dtype == 2 && s_mat.shape == [num_sites, 5],
+                "Invalid dtype/shape for ft_material"
+            );
+            let mut out = Vec::with_capacity(num_sites);
+            for (alb_slot, m) in albedo_rgb8.iter_mut().zip(s_mat.bytes.chunks_exact(5)) {
+                // Pack roughness UNORM8 into unused byte 3 of ft_albedo (0 extra reads in shader).
+                *alb_slot |= (m[0] as u32) << 24;
+                out.push(
+                    (m[1] as u32)
+                        | ((m[2] as u32) << 8)
+                        | ((m[3] as u32) << 16)
+                        | ((m[4] as u32) << 24),
+                );
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        let normal_dn8 = if let Some(s_norm) = sections.get("ft_normal") {
+            ensure!(
+                s_norm.dtype == 2 && s_norm.shape == [num_sites, 3],
+                "Invalid dtype/shape for ft_normal"
+            );
+            s_norm
+                .bytes
+                .chunks_exact(3)
+                .map(|dn| (dn[0] as u32) | ((dn[1] as u32) << 8) | ((dn[2] as u32) << 16))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(crate::FaceTextureData {
             face_ids,
             charts,
             albedo_rgb8,
+            material_f0_retro8,
+            normal_dn8,
+        })
+    } else {
+        None
+    };
+    let has_lod = sections.contains_key("lod_meta")
+        || sections.contains_key("lod_nodes")
+        || sections.contains_key("lod_tet_bd");
+    let lod = if has_lod {
+        let s_meta = sections
+            .get("lod_meta")
+            .context("Incomplete LOD data: missing lod_meta")?;
+        let s_nodes = sections
+            .get("lod_nodes")
+            .context("Incomplete LOD data: missing lod_nodes")?;
+        let s_bd = sections
+            .get("lod_tet_bd")
+            .context("Incomplete LOD data: missing lod_tet_bd")?;
+        ensure!(
+            s_meta.dtype == 3 && s_meta.shape == [5],
+            "Invalid dtype/shape for lod_meta"
+        );
+        let meta: Vec<i32> = s_meta
+            .bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let base_tet_count = usize::try_from(meta[0]).context("Negative lod base_tet_count")?;
+        let pool_tet_count = usize::try_from(meta[1]).context("Negative lod pool_tet_count")?;
+        let max_active_tets = usize::try_from(meta[2]).context("Negative lod max_active_tets")?;
+        let num_nodes = usize::try_from(meta[3]).context("Negative lod num_nodes")?;
+        let num_levels = usize::try_from(meta[4]).context("Negative lod num_levels")?;
+        ensure!(
+            pool_tet_count == nt && base_tet_count <= pool_tet_count && max_active_tets <= pool_tet_count && max_active_tets >= base_tet_count,
+            "Invalid lod_meta counts: base={base_tet_count}, pool={pool_tet_count}, max_active={max_active_tets}, nt={nt}"
+        );
+        ensure!(
+            s_nodes.dtype == 1 && s_nodes.shape == [num_nodes, 5],
+            "Invalid dtype/shape for lod_nodes"
+        );
+        ensure!(
+            s_bd.dtype == 3 && s_bd.shape == [nt, 2],
+            "Invalid dtype/shape for lod_tet_bd"
+        );
+        let mut nodes = Vec::with_capacity(num_nodes);
+        for chunk in s_nodes.bytes.chunks_exact(20) {
+            let row = [
+                f32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+                f32::from_le_bytes(chunk[12..16].try_into().unwrap()),
+                f32::from_le_bytes(chunk[16..20].try_into().unwrap()),
+            ];
+            ensure!(
+                row.iter().all(|v| v.is_finite()) && row[3] >= 0.0 && row[4] >= 0.0,
+                "Invalid nonfinite/negative value in lod_nodes"
+            );
+            nodes.push(row);
+        }
+        let mut tet_bd = Vec::with_capacity(nt);
+        let max_nid = num_nodes as i32;
+        for chunk in s_bd.bytes.chunks_exact(8) {
+            let b = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let d = i32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            ensure!(
+                (b == -1 || (b >= 0 && b < max_nid)) && (d == -1 || (d >= 0 && d < max_nid)),
+                "Out-of-bounds node id in lod_tet_bd: ({b}, {d}) vs {max_nid}"
+            );
+            tet_bd.push([b, d]);
+        }
+        Some(crate::LodData {
+            base_tet_count: base_tet_count as u32,
+            max_active_tets: max_active_tets as u32,
+            num_nodes: num_nodes as u32,
+            num_levels: num_levels as u32,
+            nodes,
+            tet_bd,
         })
     } else {
         None
@@ -274,6 +386,7 @@ pub fn parse(data: &[u8], offset: usize, nv: usize, nt: usize) -> Result<Option<
         min_t: near[1],
         empty_indices,
         face_textures,
+        lod,
     }))
 }
 
@@ -506,6 +619,47 @@ mod tests {
         assert_eq!(ft.face_ids, [-1, -1, -1, 0]);
         assert_eq!(ft.charts, [0, 2]);
         assert_eq!(ft.albedo_rgb8, [0x0000ff, 0x00ff00, 0xff0000]);
+        assert!(ft.material_f0_retro8.is_empty());
+        assert!(ft.normal_dn8.is_empty());
+
+        // Optional ft_material + ft_normal sections decode and pack roughness into albedo byte 3
+        let mat: Vec<u8> = vec![
+            10, 20, 30, 40, 50,
+            60, 70, 80, 90, 100,
+            110, 120, 130, 140, 150,
+        ];
+        let norm: Vec<u8> = vec![128, 128, 128, 140, 116, 128, 100, 150, 200];
+        let with_ext = append_tags(
+            &base,
+            &[
+                ("ft_face_ids", 3, &[1, 4], &ids),
+                ("ft_charts", 3, &[1, 2], &charts),
+                ("ft_albedo", 2, &[3, 3], &alb),
+                ("ft_material", 2, &[3, 5], &mat),
+                ("ft_normal", 2, &[3, 3], &norm),
+            ],
+        );
+        let (_, _, pbr_ext) = crate::load_rmesh_raw(&with_ext).unwrap();
+        let ft_ext = pbr_ext.unwrap().face_textures.expect("extended ft decoded");
+        assert_eq!(ft_ext.albedo_rgb8[0], 0x0000ff | (10u32 << 24));
+        assert_eq!(ft_ext.albedo_rgb8[1], 0x00ff00 | (60u32 << 24));
+        assert_eq!(ft_ext.albedo_rgb8[2], 0xff0000 | (110u32 << 24));
+        assert_eq!(
+            ft_ext.material_f0_retro8,
+            [
+                20 | (30 << 8) | (40 << 16) | (50 << 24),
+                70 | (80 << 8) | (90 << 16) | (100 << 24),
+                120 | (130 << 8) | (140 << 16) | (150 << 24),
+            ]
+        );
+        assert_eq!(
+            ft_ext.normal_dn8,
+            [
+                128 | (128 << 8) | (128 << 16),
+                140 | (116 << 8) | (128 << 16),
+                100 | (150 << 8) | (200 << 16),
+            ]
+        );
 
         // Missing ft_albedo -> error
         let incomplete = append_tags(

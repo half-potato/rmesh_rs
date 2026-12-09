@@ -178,7 +178,7 @@
           <option value="quad">Quad</option>
         </select>
       </label>
-      <label>Quality <select id="quality-preset">
+      <label>Preset <select id="quality-preset">
           <option>Lowest</option>
           <option>Low</option>
           <option>Medium</option>
@@ -187,6 +187,13 @@
           </option>
           <option disabled>Custom</option>
         </select></label>
+      <label style="font-size:13px; margin-left:6px;">
+        Quality
+        <input id="quality-knob" type="range" min="0" max="1" step="0.01" value="1"
+          style="width:90px; vertical-align:middle;">
+        <span id="quality-knob-val" style="font-size:12px;">100%</span>
+      </label>
+      <span id="lod-info" style="font-size:12px; color:#7ad0ff; margin-left:4px;"></span>
       <label>Sort <select id="sort-mode">
           <option value="gpu">GPU 32-bit</option>
           <option value="gpu16">GPU 16-bit (approximate)</option>
@@ -428,8 +435,24 @@
         viewer.set_torch_intensity(v);
         torchVal.textContent = v.toFixed(2);
       });
+      const qualityKnob = document.getElementById('quality-knob');
+      const qualityKnobVal = document.getElementById('quality-knob-val');
+      const lodInfo = document.getElementById('lod-info');
+      const syncQualityKnob = v => {
+        qualityKnob.value = Number(v).toFixed(2);
+        qualityKnobVal.textContent = Math.round(Number(v) * 100) + '%';
+      };
+      syncQualityKnob(viewer.quality_knob());
+      qualityKnob.addEventListener('input', e => {
+        const v = Number(e.target.value);
+        viewer.set_quality_knob(v);
+        syncQualityKnob(v);
+        document.getElementById('sort-mode').value = viewer.sort_mode();
+        document.getElementById('quality-preset').value = viewer.quality_preset();
+      });
       document.getElementById('quality-preset').addEventListener('change', e => {
         viewer.set_quality_preset(e.target.value);
+        syncQualityKnob(viewer.quality_knob());
         document.getElementById('sort-mode').value = viewer.sort_mode();
         document.getElementById('shell-enabled').checked = viewer.shell_enabled();
         document.getElementById('importance-enabled').checked = viewer.importance_enabled();
@@ -619,6 +642,13 @@
         frameMean = frameMean ? frameMean * 0.9 + (now - lastFrame) * 0.1 : now - lastFrame;
         lastFrame = now;
         document.getElementById('fps').textContent = viewer?.has_scene() ? (1000 / frameMean).toFixed(0) + ' FPS' : '';
+        if (viewer?.has_lod()) {
+          const act = viewer.lod_active_tets();
+          const base = Math.max(viewer.lod_base_tets(), 1);
+          lodInfo.textContent = `LOD ${(act / 1e6).toFixed(2)}M/${(base / 1e6).toFixed(2)}M (${Math.round(100 * act / base)}%)`;
+        } else {
+          lodInfo.textContent = '';
+        }
         if (viewer && viewer.has_scene()) {
           try {
             viewer.render();

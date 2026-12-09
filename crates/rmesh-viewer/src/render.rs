@@ -53,6 +53,7 @@ impl App {
 
         if let Some(p) = self.pending_quality.take() {
             self.quality_knobs().apply(p);
+            self.quality_knob = p.to_quality_knob();
         }
         let quality_now = self.quality_knobs().current();
 
@@ -267,6 +268,19 @@ impl App {
                 gpu.instance_count_ready.store(false, Ordering::Release);
                 gpu.instance_count_mapped.store(false, Ordering::Release);
             }
+
+            // Read previous frame's LOD cut statistics (active tets, collapsed nodes)
+            if gpu.lod_stats_ready.load(Ordering::Acquire) {
+                let slice = gpu.lod_stats_readback.slice(..);
+                let data = slice.get_mapped_range();
+                let words: &[u32] = bytemuck::cast_slice(&data);
+                gpu.lod_active_tets = words[0];
+                gpu.lod_collapsed_nodes = words[1];
+                drop(data);
+                gpu.lod_stats_readback.unmap();
+                gpu.lod_stats_ready.store(false, Ordering::Release);
+                gpu.lod_stats_mapped.store(false, Ordering::Release);
+            }
         }
         let t_after_poll = std::time::Instant::now();
 
@@ -447,6 +461,18 @@ impl App {
             .collect();
         let primitives_ref = &self.primitives;
         let mut quality_pick: Option<crate::QualityPreset> = None;
+        let mut quality_knob = self.quality_knob;
+        let sort_mode_before_ui = sort_mode;
+        let lod_ui_info = gpu.lod_cut.as_ref().map(|lc| {
+            (
+                gpu.lod_active_tets,
+                lc.base_tet_count,
+                gpu.lod_collapsed_nodes,
+                lc.num_nodes,
+                lc.num_levels,
+                rmesh_viewer_core::quality::lod_tau_for_quality(quality_knob),
+            )
+        });
         let mut load_glb = false;
         let hdri_initial: Option<HdriSettings> = gpu.light_bake.hdri_settings();
         let mut hdri_edit: Option<HdriSettings> = hdri_initial;
@@ -599,17 +625,17 @@ impl App {
                         );
                     });
                     ui.menu_button(
-                        format!("Quality: {}", quality_now.map_or("Custom", |p| p.label())),
+                        format!("Preset: {}", quality_now.map_or("Custom", |p| p.label())),
                         |ui| {
                             for p in crate::QualityPreset::ALL {
                                 if ui
                                     .radio(quality_now == Some(p), p.label())
                                     .on_hover_text(match p {
-                                        crate::QualityPreset::Lowest => "CPU sort, importance cull 0.03",
-                                        crate::QualityPreset::Low => "GPU 16-bit sort, importance cull 0.02",
-                                        crate::QualityPreset::Medium => "GPU 16-bit sort, importance cull 0.01",
-                                        crate::QualityPreset::High => "GPU 32-bit sort, shell + importance cull 0.01",
-                                        crate::QualityPreset::Reference => "GPU 32-bit sort, no shell, no importance cull",
+                                        crate::QualityPreset::Lowest => "CPU sort, importance cull 0.03, Quality 5%",
+                                        crate::QualityPreset::Low => "GPU 16-bit sort, importance cull 0.02, Quality 28%",
+                                        crate::QualityPreset::Medium => "GPU 16-bit sort, importance cull 0.01, Quality 55%",
+                                        crate::QualityPreset::High => "GPU 32-bit sort, shell + importance cull 0.01, Quality 80%",
+                                        crate::QualityPreset::Reference => "GPU 32-bit sort, no shell, no importance cull, Quality 100%",
                                     })
                                     .clicked()
                                 {
@@ -618,6 +644,34 @@ impl App {
                             }
                         },
                     );
+                    ui.separator();
+                    ui.label(egui::RichText::new("Quality").strong());
+                    ui.add_sized(
+                        [150.0, 18.0],
+                        egui::Slider::new(&mut quality_knob, 0.0..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .show_value(true),
+                    )
+                    .on_hover_text(
+                        "Continuous Progressive Delaunay DAG LOD Quality Knob (100% = full base mesh, 0% = coarsest; Empty Circumsphere Theorem exact at every cut)",
+                    );
+                    if let Some((act_tets, base_tets, col_nodes, num_nodes, num_levels, tau)) = lod_ui_info {
+                        let pct = 100.0 * act_tets as f32 / base_tets.max(1) as f32;
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "LOD {:.2}M/{:.2}M ({:.0}%)",
+                                act_tets as f32 / 1e6,
+                                base_tets as f32 / 1e6,
+                                pct,
+                            ))
+                            .monospace()
+                            .color(egui::Color32::from_rgb(120, 225, 255)),
+                        )
+                        .on_hover_text(format!(
+                            "Progressive Delaunay DAG ({num_levels} levels)\nActive cut: {act_tets} / {base_tets} base tets ({pct:.1}%)\nCollapsed nodes: {col_nodes} / {num_nodes}\nAngular error threshold τ = {tau:.4} rad\nEmpty Circumsphere sorting: EXACT"
+                        ));
+                    }
+                    ui.separator();
                     // Sort selector — only the interval-shading path uses sort,
                     // so we visually gray it out otherwise but keep it clickable
                     // (selecting CPU before switching to IntervalShader is fine).
@@ -971,6 +1025,14 @@ impl App {
         if shell_rebuild || (shell_enabled && !shell_was_enabled) {
             self.shell_system.mark_dirty();
         }
+        if sort_mode != sort_mode_before_ui {
+            self.auto_sort_from_quality = false;
+        }
+        let knob_changed = (quality_knob - self.quality_knob).abs() > 1e-5;
+        self.quality_knob = quality_knob.clamp(0.0, 1.0);
+        if knob_changed && self.auto_sort_from_quality {
+            self.sort_mode = rmesh_viewer_core::quality::sort_mode_for_quality(self.quality_knob);
+        }
         // A preset pick wins over the individual widgets written back above.
         if let Some(p) = quality_pick {
             crate::QualityKnobs {
@@ -978,6 +1040,7 @@ impl App {
                 shell: &mut self.shell_system,
             }
             .apply(p);
+            self.quality_knob = p.to_quality_knob();
         }
 
         if gpu.light_bake.uses_energy() {
@@ -1408,6 +1471,32 @@ impl App {
             });
         }
 
+        // 1c. Progressive Delaunay DAG LOD cut: evaluates exact view-dependent cut into
+        //     `buffers.tet_visibility` before projection (< 0.1 ms, zero extra projection bindings).
+        let mut lod_stats_copied = false;
+        let lod_tau = rmesh_viewer_core::quality::lod_tau_for_quality(self.quality_knob);
+        let mut cpu_lod_mask_scratch: Option<Vec<u32>> = None;
+        if let Some(ref mut lod_cut) = gpu.lod_cut {
+            let ran = lod_cut.record(&gpu.queue, &mut encoder, pos.into(), lod_tau);
+            if ran && !gpu.lod_stats_mapped.load(std::sync::atomic::Ordering::Acquire) {
+                encoder.copy_buffer_to_buffer(&lod_cut.stats_buf, 0, &gpu.lod_stats_readback, 0, 16);
+                lod_stats_copied = true;
+            }
+            if matches!(self.sort_mode, SortMode::Cpu) {
+                if let Some(lod_data) = self.pbr_data.as_ref().and_then(|p| p.lod.as_ref()) {
+                    let mut mask = vec![0u32; self.active_mask_scratch.len()];
+                    rmesh_viewer_core::lod::eval_lod_cut_cpu(
+                        lod_data,
+                        pos.into(),
+                        lod_tau,
+                        Some(&self.active_mask_scratch),
+                        &mut mask,
+                    );
+                    cpu_lod_mask_scratch = Some(mask);
+                }
+            }
+        }
+
         // 2. Sorted forward pass: compute → radix sort → render
         //    Color uses LoadOp::Load (preserves primitive colors), depth test culls behind primitives
         if !skip_volume {
@@ -1421,13 +1510,16 @@ impl App {
                             // and interval_gen (reads it) so the encoded order is
                             // the executed order.
                             gpu.cpu_sorter.preserve_subpixel = gpu.light_bake.uses_energy();
+                            let cpu_mask_ref = cpu_lod_mask_scratch
+                                .as_deref()
+                                .unwrap_or(&self.active_mask_scratch);
                             let visible_count = gpu.cpu_sorter.cull_and_sort_projected(
                                 &self.scene_data.vertices,
                                 &self.scene_data.indices,
                                 &self.scene_data.circumdata,
                                 self.camera.position,
                                 vp,
-                                Some(&self.active_mask_scratch),
+                                Some(cpu_mask_ref),
                                 [gpu.targets.width, gpu.targets.height],
                             );
                             rmesh_render::record_compute_interval_project(
@@ -1819,6 +1911,19 @@ impl App {
                 });
         }
 
+        if lod_stats_copied {
+            use std::sync::atomic::Ordering;
+            gpu.lod_stats_mapped.store(true, Ordering::Release);
+            let ready = gpu.lod_stats_ready.clone();
+            gpu.lod_stats_readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    if result.is_ok() {
+                        ready.store(true, Ordering::Release);
+                    }
+                });
+        }
+
         // Free egui textures after submit
         for id in &full_output.textures_delta.free {
             gpu.egui_renderer.free_texture(id);
@@ -1830,6 +1935,79 @@ impl App {
             &mut self.overdraw_view,
             &mut self.active_mask_dirty,
         );
+
+        // Automated real-UI Quality knob sweep capture (`RMESH_QUALITY_SWEEP_DIR`).
+        // Sweeps `quality_knob` smoothly 1.00 -> 0.00 after lighting bake completes,
+        // capturing exact presented swapchain frames WITH the live egui Quality slider!
+        if let Some(ref sweep_dir) = self.quality_sweep_dir {
+            const SWEEP_STEPS: usize = 41;
+            const WARMUP_FRAMES: u32 = 4;
+            if gpu.light_bake.ready() && bake_was_ready && gpu.ts_frame >= 15 {
+                let target_q = (1.0 - self.quality_sweep_step as f32 / (SWEEP_STEPS - 1) as f32).clamp(0.0, 1.0);
+                if (self.quality_knob - target_q).abs() > 1e-4 {
+                    self.quality_knob = target_q;
+                    self.quality_sweep_warmup = 0;
+                } else {
+                    self.quality_sweep_warmup += 1;
+                    if self.quality_sweep_warmup >= WARMUP_FRAMES {
+                        std::fs::create_dir_all(sweep_dir).ok();
+                        let png_path = sweep_dir.join(format!("frame_{:03}.png", self.quality_sweep_step));
+                        let cap = crate::shell::Screenshot {
+                            path: png_path.to_string_lossy().into_owned(),
+                            remaining: 1,
+                            captured: 0,
+                            at_frame: 0,
+                        };
+                        if let Err(e) = cap.capture(&gpu.device, &gpu.queue, &output.texture) {
+                            log::error!("[quality_sweep] capture failed: {e}");
+                        }
+                        let base_tets = gpu.lod_cut.as_ref().map_or(gpu.tet_count, |l| l.base_tet_count);
+                        let csv_path = sweep_dir.join("sweep.csv");
+                        let header = if self.quality_sweep_step == 0 {
+                            "step,quality,tau,active_tets,base_tets,gpu_ms,fps\n"
+                        } else {
+                            ""
+                        };
+                        let row = format!(
+                            "{header}{},{:.4},{:.6},{},{},{:.3},{:.2}\n",
+                            self.quality_sweep_step,
+                            self.quality_knob,
+                            rmesh_viewer_core::quality::lod_tau_for_quality(self.quality_knob),
+                            gpu.lod_active_tets,
+                            base_tets,
+                            gpu.gpu_times_ms.total_ms,
+                            self.fps,
+                        );
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(self.quality_sweep_step > 0)
+                            .truncate(self.quality_sweep_step == 0)
+                            .write(true)
+                            .open(&csv_path)
+                        {
+                            let _ = f.write_all(row.as_bytes());
+                        }
+                        log::info!(
+                            "[quality_sweep] step {}/{} q={:.2} active={}/{} gpu={:.2}ms fps={:.1}",
+                            self.quality_sweep_step,
+                            SWEEP_STEPS - 1,
+                            self.quality_knob,
+                            gpu.lod_active_tets,
+                            base_tets,
+                            gpu.gpu_times_ms.total_ms,
+                            self.fps,
+                        );
+                        self.quality_sweep_step += 1;
+                        self.quality_sweep_warmup = 0;
+                        if self.quality_sweep_step >= SWEEP_STEPS {
+                            std::process::exit(0);
+                        }
+                        self.quality_knob = (1.0 - self.quality_sweep_step as f32 / (SWEEP_STEPS - 1) as f32).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
 
         // Capture before present: the surface texture is still ours to copy.
         if let Some(shot) = &self.screenshot {

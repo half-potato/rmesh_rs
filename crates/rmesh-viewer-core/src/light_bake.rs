@@ -112,17 +112,22 @@ impl DiffuseBake {
         let now = web_time::Instant::now();
         let energy = pbr.is_some_and(|p| !p.energy_material.is_empty());
         let empty_indices = pbr.map_or(&[][..], |p| p.empty_indices.as_slice());
-        let active_tets = scene.tet_count as usize;
+        let base_tets = pbr
+            .and_then(|p| p.lod.as_ref())
+            .map_or(scene.tet_count as usize, |l| l.base_tet_count as usize);
+        let active_tets = base_tets;
         let has_empty = !empty_indices.is_empty();
-        let bake_indices_cpu: Vec<u32> = if has_empty {
-            let mut v = Vec::with_capacity(scene.indices.len() + empty_indices.len());
-            v.extend_from_slice(&scene.indices);
+        let has_lod = base_tets < scene.tet_count as usize;
+        let need_bake_indices = has_empty || has_lod;
+        let bake_indices_cpu: Vec<u32> = if need_bake_indices {
+            let mut v = Vec::with_capacity(base_tets * 4 + empty_indices.len());
+            v.extend_from_slice(&scene.indices[..base_tets * 4]);
             v.extend_from_slice(empty_indices);
             v
         } else {
             Vec::new()
         };
-        let trace_indices: &[u32] = if has_empty {
+        let trace_indices: &[u32] = if need_bake_indices {
             &bake_indices_cpu
         } else {
             &scene.indices
@@ -171,7 +176,7 @@ impl DiffuseBake {
         let mut anchor = vec![u32::MAX; scene.vertex_count as usize];
         let mut anchor_density = vec![f32::INFINITY; scene.vertex_count as usize];
         let mut roughness = vec![[0.0f32; 2]; scene.vertex_count as usize];
-        for (t, ids) in scene.indices.chunks_exact(4).enumerate() {
+        for (t, ids) in scene.indices[..base_tets * 4].chunks_exact(4).enumerate() {
             let d = scene.densities[t];
             for &v in ids {
                 let idx = v as usize;
@@ -257,7 +262,7 @@ impl DiffuseBake {
         let shadow_epsilon = ((glam::Vec3::from_array(hi)-glam::Vec3::from_array(lo)).length()*1e-7).max(1e-7);
         let vertex_meta = upload("bake_vertex_meta", bytemuck::cast_slice(&meta));
         let neighbors = upload("bake_neighbors", bytemuck::cast_slice(&trace_adjacency));
-        let bake_indices_buf = has_empty.then(|| upload("bake_indices", bytemuck::cast_slice(trace_indices)));
+        let bake_indices_buf = need_bake_indices.then(|| upload("bake_indices", bytemuck::cast_slice(trace_indices)));
         let albedo = upload("bake_albedo", if energy { bytemuck::bytes_of(&[0f32;4]) } else { bytemuck::cast_slice(&material) });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bake_params"),
@@ -380,7 +385,7 @@ impl DiffuseBake {
             cached: Vec::new(),
             offset: 0,
             count: scene.vertex_count,
-            tet_count: scene.tet_count,
+            tet_count: active_tets as u32,
             initialized: false,
             generation: 0,
             started: web_time::Instant::now(),
@@ -531,7 +536,7 @@ mod tests {
         let scene=build_test_scene(vec![-1.,-1.,0., 1.,-1.,0., 0.,1.,0., 0.,0.,1.],vec![0,1,2,3],vec![0.],vec![0.;3]);
         let pbr=PbrData {roughness:vec![0.3],albedo:vec![0.5;3],energy_material:vec![0.3,0.4,0.4,0.4,0.0],
             energy_lut:crate::energy::LUT.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect(),
-            geom_normals:vec![0.,0.,-1.].repeat(4),render_min_t:None,empty_indices:vec![],face_textures:None,env_feature:vec![],vertex_normals:vec![],tone_curve:vec![],metallic:vec![],f0_dielectric:vec![]};
+            geom_normals:vec![0.,0.,-1.].repeat(4),render_min_t:None,empty_indices:vec![],face_textures:None,lod:None,env_feature:vec![],vertex_normals:vec![],tone_curve:vec![],metallic:vec![],f0_dielectric:vec![]};
         let buffers=SceneBuffers::upload(&device,&queue,&scene);
         let (material,_)=upload_material(&device,&queue,&scene,Some(&pbr),&buffers);
         let mut bake=LightBake::new(&device,&queue,&scene,&ShCoeffs{degree:0,coeffs:vec![0.;3]},Some(&pbr),&buffers);
@@ -567,7 +572,7 @@ mod tests {
             let pbr=PbrData {roughness:vec![0.5;2],albedo:vec![1.;6],
                 energy_material:vec![0.5,0.04,0.04,0.04,0., 0.5,neighbor_f0,neighbor_f0,neighbor_f0,0.],
                 energy_lut:crate::energy::LUT.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect(),
-                geom_normals:vec![0.,0.,normal_z].repeat(5),render_min_t:None,empty_indices:vec![],face_textures:None,env_feature:vec![],vertex_normals:vec![],tone_curve:vec![],metallic:vec![],f0_dielectric:vec![]};
+                geom_normals:vec![0.,0.,normal_z].repeat(5),render_min_t:None,empty_indices:vec![],face_textures:None,lod:None,env_feature:vec![],vertex_normals:vec![],tone_curve:vec![],metallic:vec![],f0_dielectric:vec![]};
             let buffers=SceneBuffers::upload(&device,&queue,&scene);
             let (material,_)=upload_material(&device,&queue,&scene,Some(&pbr),&buffers);
             let mut bake=LightBake::new(&device,&queue,&scene,&ShCoeffs{degree:0,coeffs:vec![0.;6]},Some(&pbr),&buffers);
@@ -591,7 +596,7 @@ mod tests {
         let scene=build_test_scene(vec![0.,0.,0., 1.,0.,0., 0.,1.,0., 0.,0.,1.],vec![0,1,2,3],vec![0.],vec![0.;3]);
         let pbr=PbrData {roughness:vec![0.04],albedo:vec![0.5;3],energy_material:vec![0.04,0.1,0.3,0.7,0.8],
             energy_lut:crate::energy::LUT.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect(),
-            geom_normals:vec![0.,0.,1.].repeat(4),render_min_t:None,empty_indices:vec![],face_textures:None,env_feature:vec![],vertex_normals:vec![],tone_curve:vec![],metallic:vec![],f0_dielectric:vec![]};
+            geom_normals:vec![0.,0.,1.].repeat(4),render_min_t:None,empty_indices:vec![],face_textures:None,lod:None,env_feature:vec![],vertex_normals:vec![],tone_curve:vec![],metallic:vec![],f0_dielectric:vec![]};
         let buffers=SceneBuffers::upload(&device,&queue,&scene);
         let (material,_)=upload_material(&device,&queue,&scene,Some(&pbr),&buffers);
         let mut bake=LightBake::new(&device,&queue,&scene,&ShCoeffs{degree:0,coeffs:vec![0.;3]},Some(&pbr),&buffers);

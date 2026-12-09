@@ -1,4 +1,4 @@
-struct Frame { eye:vec4f, probe:vec4f, counts:vec4u, components:vec4f, probes:array<vec4f,5>, influence:vec4f }
+struct Frame { eye:vec4f, probe:vec4f, counts:vec4u, components:vec4f, probes:array<vec4f,5>, influence:vec4f, trace_counts:vec4u }
 @group(0) @binding(0) var<uniform> frame:Frame;
 @group(0) @binding(1) var<storage,read> vertices:array<f32>;
 @group(0) @binding(2) var<storage,read> indices:array<u32>;
@@ -30,7 +30,7 @@ fn shadow_epsilon()->f32{return frame.probe.w;}
 fn shadow_limit()->u32{return 4096u;}
 fn shadow_cutoff()->f32{return 12.0;}
 fn shadow_boundary_only()->bool{return true;}
-fn active_tet_count()->u32{return frame.counts.y;}
+fn active_tet_count()->u32{return frame.trace_counts.x;}
 
 // Precompute static SoA ray-segment (cell, weight) lists for all 5x6x64x64 probe rays
 // once per geometry revision, and collect the compact unique set of touched cells so
@@ -47,7 +47,7 @@ fn capture_cache(@builtin(global_invocation_id) id:vec3u){
     var count=0u;var overflow=false;
     for(var step=0u;step<4096u;step++){
         let seg=segment(o,d,t,frame.eye.w,current);
-        if(seg.cell>=0 && u32(seg.cell)<frame.counts.y){
+        if(seg.cell>=0 && u32(seg.cell)<active_tet_count()){
             let cell=u32(seg.cell);
             let rho=max(density[cell],0.0);
             let dt=max(seg.end-t,0.0);
@@ -95,7 +95,7 @@ fn capture(@builtin(global_invocation_id) id:vec3u){
         var t=0.0;var current=bitcast<i32>(probe.w);var trans=1.0;
         for(var step=0u;step<4096u;step++){
             let seg=segment(o,d,t,frame.eye.w,current);
-            if(seg.cell>=0 && u32(seg.cell)<frame.counts.y){
+            if(seg.cell>=0 && u32(seg.cell)<active_tet_count()){
                 let cell=u32(seg.cell);
                 let rho=max(density[cell],0.0);
                 let dt=max(seg.end-t,0.0);
@@ -167,7 +167,7 @@ fn cache_visibility(@builtin(global_invocation_id) id:vec3u){
         let dir=delta/max(distance,1e-30);
         for(var step=0u;step<4096u && !completed;step++){
             let seg=segment(p,dir,t,far,cell);
-            if(seg.cell>=0 && u32(seg.cell)<frame.counts.y){tau+=max(density[u32(seg.cell)],0.0)*max(seg.end-t,0.0);}
+            if(seg.cell>=0 && u32(seg.cell)<active_tet_count()){tau+=max(density[u32(seg.cell)],0.0)*max(seg.end-t,0.0);}
             completed=seg.end>=far || !seg.hit || tau>=12.0;
             t=seg.end;cell=seg.next;
         }
@@ -236,7 +236,7 @@ fn bake_sky_visibility(@builtin(global_invocation_id) id:vec3u){
         var tau=0.0;var t=0.0;var cell=start_cell;
         for(var step=0u;step<128u;step++){
             let seg=segment(p,dir,t,ao_radius,cell);
-            if(seg.cell>=0 && u32(seg.cell)<frame.counts.y){
+            if(seg.cell>=0 && u32(seg.cell)<active_tet_count()){
                 let t0=max(t,ao_bias);
                 let dt=max(seg.end-t0,0.0);
                 if(dt>0.0){

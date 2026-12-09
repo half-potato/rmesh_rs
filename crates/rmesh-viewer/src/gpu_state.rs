@@ -196,4 +196,11 @@ pub struct GpuState {
     pub instance_count_mapped: Arc<AtomicBool>,
     // PBR aux data (per-tet material channels, uploaded when PBR data present)
     pub aux_data_buf: Option<wgpu::Buffer>,
+    // Progressive Delaunay DAG LOD
+    pub lod_cut: Option<rmesh_viewer_core::lod::LodCut>,
+    pub lod_stats_readback: wgpu::Buffer,
+    pub lod_stats_ready: Arc<AtomicBool>,
+    pub lod_stats_mapped: Arc<AtomicBool>,
+    pub lod_active_tets: u32,
+    pub lod_collapsed_nodes: u32,
 }

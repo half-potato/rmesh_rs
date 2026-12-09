@@ -17,6 +17,7 @@ struct Frame {
     components: [f32; 4],
     probes: [[f32; 4]; 5],
     influence: [f32; 4],
+    trace_counts: [u32; 4],
 }
 struct Pass {
     pipeline: wgpu::ComputePipeline,
@@ -130,18 +131,18 @@ fn point_in_cell(scene: &SceneData, t: usize, p: Vec3) -> bool {
 }
 /// One exported camera plus four local offsets. Avoid dense cells and use dense
 /// scene bounds rather than the potentially enormous empty background tets.
-fn probe_positions(scene: &SceneData, lo: Vec3, hi: Vec3) -> ([Vec3; 5], f32) {
+fn probe_positions(scene: &SceneData, base_tets: usize, lo: Vec3, hi: Vec3) -> ([Vec3; 5], f32) {
     let camera = Vec3::from_slice(&scene.start_pose[..3]);
     let alpha = crate::flare::tet_alphas(
         &scene.vertices,
-        &scene.indices,
-        &scene.densities,
-        scene.tet_count as usize,
+        &scene.indices[..base_tets * 4],
+        &scene.densities[..base_tets],
+        base_tets,
     );
     let mut dense_lo = Vec3::splat(f32::INFINITY);
     let mut dense_hi = Vec3::splat(f32::NEG_INFINITY);
     let mut nearest_surface = f32::INFINITY;
-    for (t, ids) in scene.indices.chunks_exact(4).enumerate() {
+    for (t, ids) in scene.indices[..base_tets * 4].chunks_exact(4).enumerate() {
         if alpha[t] > 0.1 {
             for &i in ids {
                 let p = Vec3::from_slice(&scene.vertices[3 * i as usize..3 * i as usize + 3]);
@@ -178,7 +179,7 @@ fn probe_positions(scene: &SceneData, lo: Vec3, hi: Vec3) -> ([Vec3; 5], f32) {
     let exterior = hi + Vec3::splat((hi - lo).length().max(1.0) * 0.05);
     let safe = |p: Vec3| {
         p.is_finite()
-            && !(0..scene.tet_count as usize).any(|t| alpha[t] > 0.01 && point_in_cell(scene, t, p))
+            && !(0..base_tets).any(|t| alpha[t] > 0.01 && point_in_cell(scene, t, p))
     };
     let positions = targets.map(|target| {
         // Prefer short moves back toward the camera before falling back outside.
@@ -379,13 +380,17 @@ impl EnergyForward {
         );
         let face_tex = pbr.face_textures.as_ref().map(|ft| {
             let fallback_offset = ft.albedo_rgb8.len() as u32;
+            let has_ft_material = !ft.material_f0_retro8.is_empty();
+            let has_ft_normal = !ft.normal_dn8.is_empty();
             let mut albedo_all = Vec::with_capacity(ft.albedo_rgb8.len() + scene.tet_count as usize);
             albedo_all.extend_from_slice(&ft.albedo_rgb8);
-            for rgb in pbr.albedo.chunks_exact(3) {
+            for (t, rgb) in pbr.albedo.chunks_exact(3).enumerate() {
                 let r = (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 let g = (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 let b = (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-                albedo_all.push(r | (g << 8) | (b << 16));
+                let rough = pbr.energy_material[5 * t];
+                let ru = (((rough - 0.04) / 0.96).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                albedo_all.push(r | (g << 8) | (b << 16) | (ru << 24));
             }
             // Pre-pack chart_id (bits 0..25) together with canonical ascending-vertex-ID
             // face corner permutation (c0 << 26 | c1 << 28 | c2 << 30) so neither vertex
@@ -439,10 +444,30 @@ impl EnergyForward {
                 bytemuck::cast_slice(&albedo_all),
                 wgpu::BufferUsages::STORAGE,
             );
+            let dummy_u32 = [0u32];
+            let mat_slice: &[u32] = if has_ft_material { &ft.material_f0_retro8 } else { &dummy_u32 };
+            let norm_slice: &[u32] = if has_ft_normal { &ft.normal_dn8 } else { &dummy_u32 };
+            let ft_material_buf = buffer(
+                device,
+                "ft_material",
+                bytemuck::cast_slice(mat_slice),
+                wgpu::BufferUsages::STORAGE,
+            );
+            let ft_normal_buf = buffer(
+                device,
+                "ft_normal",
+                bytemuck::cast_slice(norm_slice),
+                wgpu::BufferUsages::STORAGE,
+            );
             let info_buf = buffer(
                 device,
                 "ft_info",
-                bytemuck::cast_slice(&[fallback_offset, 0u32, 0u32, 0u32]),
+                bytemuck::cast_slice(&[
+                    fallback_offset,
+                    u32::from(has_ft_material),
+                    u32::from(has_ft_normal),
+                    0u32,
+                ]),
                 wgpu::BufferUsages::UNIFORM,
             );
             let ro_storage = |binding, visibility| wgpu::BindGroupLayoutEntry {
@@ -456,14 +481,14 @@ impl EnergyForward {
                 count: None,
             };
             // Vertex stage uses 3 (group 0) + 5 (group 1) = 8 storage buffers <= 8.
-            // Fragment stage uses 1 (group 0) + 2 (group 1) = 3 storage buffers <= 8.
+            // Fragment stage uses 1 (group 0) + 4 (group 1: ft_albedo, cell_materials, ft_material, ft_normal) = 5 <= 8.
             let mut layout_entries = vec![
                 ro_storage(0, wgpu::ShaderStages::VERTEX),
                 ro_storage(1, wgpu::ShaderStages::VERTEX),
                 ro_storage(2, wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -529,6 +554,8 @@ impl EnergyForward {
                 },
                 count: None,
             });
+            layout_entries.push(ro_storage(13, wgpu::ShaderStages::FRAGMENT));
+            layout_entries.push(ro_storage(14, wgpu::ShaderStages::FRAGMENT));
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("energy_face_textures_bgl"),
                 entries: &layout_entries,
@@ -562,16 +589,31 @@ impl EnergyForward {
                 binding: 12,
                 resource: hdri.uniform_buf.as_entire_binding(),
             });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 13,
+                resource: ft_material_buf.as_entire_binding(),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 14,
+                resource: ft_normal_buf.as_entire_binding(),
+            });
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("energy_face_textures_bg"),
                 layout: &layout,
                 entries: &bg_entries,
             });
             log::info!(
-                "Uploaded entry-face albedo atlas: {} charts, {} sites ({:.1} MB)",
+                "Uploaded entry-face atlas: {} charts, {} sites (mat={}, norm={}, {:.1} MB)",
                 ft.charts.len() / 2,
                 ft.albedo_rgb8.len(),
-                (albedo_all.len() * 4 + face_packed.len() * 16 + ft.charts.len() * 4) as f64 / 1e6,
+                has_ft_material,
+                has_ft_normal,
+                (albedo_all.len() * 4
+                    + face_packed.len() * 16
+                    + ft.charts.len() * 4
+                    + mat_slice.len() * 4
+                    + norm_slice.len() * 4) as f64
+                    / 1e6,
             );
             (layout, bg)
         });
@@ -582,7 +624,11 @@ impl EnergyForward {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        let (probes, radius) = probe_positions(scene, lo, hi);
+        let base_tets = pbr
+            .lod
+            .as_ref()
+            .map_or(scene.tet_count as usize, |l| l.base_tet_count as usize);
+        let (probes, radius) = probe_positions(scene, base_tets, lo, hi);
         let probe = probes[0];
         let diameter = (hi - lo).length().max(1e-3);
         log::info!(
@@ -627,6 +673,7 @@ impl EnergyForward {
                 PROBE_LEVELS,
                 probe_cells[0],
             ],
+            trace_counts: [base_tets as u32, 0, 0, 0],
         };
         let frame = buffer(
             device,
@@ -1076,6 +1123,7 @@ mod tests {
             render_min_t: None,
             empty_indices: vec![],
             face_textures: None,
+            lod: None,
             env_feature: vec![],
             vertex_normals: vec![],
             tone_curve: vec![],

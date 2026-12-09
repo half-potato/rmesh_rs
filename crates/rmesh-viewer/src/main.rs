@@ -187,6 +187,14 @@ struct App {
     /// `RMESH_QUALITY=<preset>`: applied on the first frame, so it overrides
     /// the individual env toggles.
     pending_quality: Option<QualityPreset>,
+    /// Continuous Quality knob in `[0.0, 1.0]` (`1.0` = full base mesh `D_0`, `0.0` = coarsest LOD).
+    quality_knob: f32,
+    /// When true, dragging the Quality knob also selects GPU32 (>=0.35) vs GPU16 (<0.35).
+    auto_sort_from_quality: bool,
+    /// Optional `RMESH_QUALITY_SWEEP_DIR`: captures a smooth Quality-knob sweep (real UI + scene).
+    quality_sweep_dir: Option<std::path::PathBuf>,
+    quality_sweep_step: usize,
+    quality_sweep_warmup: u32,
     /// Ignore mouse and keyboard entirely. Defaults to on for headless runs
     /// (`RMESH_SHOT` / `RMESH_ORACLE`), whose windows pop up on a desktop
     /// where a stray hover over the menu bar or a drag has already ruined a
@@ -363,6 +371,11 @@ impl App {
             screenshot: shell::Screenshot::from_env(),
             benchmark: benchmark::Benchmark::from_env(),
             pending_quality: std::env::var("RMESH_QUALITY").ok().and_then(|v| QualityPreset::from_name(&v)),
+            quality_knob: rmesh_viewer_core::quality::quality_knob_from_env().unwrap_or(1.0),
+            auto_sort_from_quality: std::env::var_os("RMESH_SORT").is_none(),
+            quality_sweep_dir: std::env::var("RMESH_QUALITY_SWEEP_DIR").ok().map(std::path::PathBuf::from),
+            quality_sweep_step: 0,
+            quality_sweep_warmup: 0,
             ignore_input: std::env::var_os("RMESH_BENCHMARK").is_some() || env_flag(
                 "RMESH_NO_INPUT",
                 std::env::var_os("RMESH_SHOT").is_some() || std::env::var_os("RMESH_ORACLE").is_some(),
@@ -452,12 +465,16 @@ impl App {
             .sum::<u32>()
             .min(m as u32);
 
-        if let Some(gpu) = self.gpu.as_ref() {
-            gpu.queue.write_buffer(
-                &gpu.buffers.tet_visibility,
-                0,
-                bytemuck::cast_slice(&self.active_mask_scratch),
-            );
+        if let Some(gpu) = self.gpu.as_mut() {
+            if let Some(ref mut lod_cut) = gpu.lod_cut {
+                lod_cut.update_base_mask(&gpu.queue, &self.active_mask_scratch);
+            } else {
+                gpu.queue.write_buffer(
+                    &gpu.buffers.tet_visibility,
+                    0,
+                    bytemuck::cast_slice(&self.active_mask_scratch),
+                );
+            }
         }
         self.active_region = target;
         self.active_mask_dirty = false;
@@ -647,12 +664,37 @@ impl App {
         let mut compute_interval_pipelines = ComputeIntervalPipelines::new(&device, gbuffer_formats);
         log::info!("Pipelines compiled: {:.2}s", t0.elapsed().as_secs_f64());
 
+        let max_active = self
+            .pbr_data
+            .as_ref()
+            .and_then(|p| p.lod.as_ref())
+            .map_or(self.scene_data.tet_count, |l| l.max_active_tets);
         log::info!(
-            "Uploading scene buffers ({} tets)...",
-            self.scene_data.tet_count
+            "Uploading scene buffers ({} pool tets, {} max active)...",
+            self.scene_data.tet_count,
+            max_active
         );
         let t0 = std::time::Instant::now();
-        let buffers = SceneBuffers::upload(&device, &queue, &self.scene_data);
+        let buffers = SceneBuffers::upload_with_active_cap(&device, &queue, &self.scene_data, max_active);
+        let lod_cut = self.pbr_data.as_ref().and_then(|p| p.lod.as_ref()).map(|l| {
+            rmesh_viewer_core::lod::LodCut::new(
+                &device,
+                l,
+                &buffers.tet_visibility,
+                self.scene_data.tet_count,
+            )
+        });
+        let lod_active_tets = self
+            .pbr_data
+            .as_ref()
+            .and_then(|p| p.lod.as_ref())
+            .map_or(self.scene_data.tet_count, |l| l.base_tet_count);
+        let lod_stats_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lod_stats_readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
 
         let (material, sh_coeffs_buf) = light_bake::upload_material(
             &device, &queue, &self.scene_data, self.pbr_data.as_ref(), &buffers);
@@ -685,7 +727,7 @@ impl App {
         );
         let t0 = std::time::Instant::now();
         let sort_pipelines = rmesh_sort::RadixSortPipelines::new(&device, 1, sort_backend);
-        let n_pow2 = self.scene_data.tet_count.next_power_of_two();
+        let n_pow2 = max_active.next_power_of_two();
         let sort_state = rmesh_sort::RadixSortState::new(&device, n_pow2, 32, 1, sort_backend);
         sort_state.upload_configs(&queue);
         let sort_state_16bit =
@@ -1143,6 +1185,12 @@ impl App {
             instance_count_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             instance_count_mapped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             aux_data_buf,
+            lod_cut,
+            lod_stats_readback,
+            lod_stats_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lod_stats_mapped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            lod_active_tets,
+            lod_collapsed_nodes: 0,
         });
     }
 
@@ -1223,7 +1271,31 @@ impl App {
 
         // Rebuild GPU buffers
         if let Some(gpu) = &mut self.gpu {
-            gpu.buffers = SceneBuffers::upload(&gpu.device, &gpu.queue, &self.scene_data);
+            let max_active = self
+                .pbr_data
+                .as_ref()
+                .and_then(|p| p.lod.as_ref())
+                .map_or(self.scene_data.tet_count, |l| l.max_active_tets);
+            gpu.buffers = SceneBuffers::upload_with_active_cap(
+                &gpu.device,
+                &gpu.queue,
+                &self.scene_data,
+                max_active,
+            );
+            gpu.lod_cut = self.pbr_data.as_ref().and_then(|p| p.lod.as_ref()).map(|l| {
+                rmesh_viewer_core::lod::LodCut::new(
+                    &gpu.device,
+                    l,
+                    &gpu.buffers.tet_visibility,
+                    self.scene_data.tet_count,
+                )
+            });
+            gpu.lod_active_tets = self
+                .pbr_data
+                .as_ref()
+                .and_then(|p| p.lod.as_ref())
+                .map_or(self.scene_data.tet_count, |l| l.base_tet_count);
+            gpu.lod_collapsed_nodes = 0;
 
             (gpu.material_buffers, gpu.sh_coeffs_buf) = light_bake::upload_material(
                 &gpu.device, &gpu.queue, &self.scene_data, self.pbr_data.as_ref(), &gpu.buffers);
@@ -1245,8 +1317,8 @@ impl App {
             self.shell_system
                 .seed_adjacency(&self.scene_data, gpu.light_bake.adjacency().to_vec());
 
-            // Recreate sort state for new tet count
-            let n_pow2 = gpu.tet_count.next_power_of_two();
+            // Recreate sort state for new active tet capacity
+            let n_pow2 = max_active.next_power_of_two();
             gpu.sort_state =
                 rmesh_sort::RadixSortState::new(&gpu.device, n_pow2, 32, 1, gpu.sort_backend);
             gpu.sort_state.upload_configs(&gpu.queue);

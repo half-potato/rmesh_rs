@@ -91,6 +91,12 @@ struct SceneState {
     last_sort_vp: Option<[f32; 16]>,
     visible_count: usize,
     gpu_sort: Option<rmesh_sort::RadixSortState>,
+    active_cap: u32,
+    base_tet_count: u32,
+    lod_cut: Option<rmesh_viewer_core::lod::LodCut>,
+    lod_data: Option<rmesh_data::LodData>,
+    lod_active_mask: Vec<u32>,
+    lod_active_count: u32,
 }
 
 struct VertexGrab {
@@ -151,6 +157,7 @@ pub struct WebViewer {
     gpu_sort_pipelines: Option<rmesh_sort::RadixSortPipelines>,
     use_gpu_sort: bool,
     sort_bits: u32,
+    quality_knob: f32,
     flare_model: Option<rmesh_anim::GltfScene>,
     animation: Option<rmesh_anim::GltfScene>,
     animation_offsets: (usize, usize),
@@ -336,6 +343,7 @@ impl WebViewer {
             gpu_sort_pipelines: None,
             use_gpu_sort: true,
             sort_bits: 32,
+            quality_knob: 1.0,
             flare_model: None,
             animation: None,
             animation_offsets: (0, 0),
@@ -497,22 +505,39 @@ impl WebViewer {
         self.queue
             .write_buffer(&scene.buffers.uniforms, 0, bytemuck::bytes_of(&uniforms));
 
+        let lod_tau = rmesh_viewer_core::quality::lod_tau_for_quality(self.quality_knob);
         // ----- CPU frustum cull + back-to-front sort -----
         // CPU fallback: reuse the sorted list while the view is unchanged.
-        // Resize and importance-mask edits invalidate this cache explicitly.
+        // Resize, quality-knob, and importance-mask edits invalidate this cache explicitly.
         if self.show_scene && !self.shell_only && !self.use_gpu_sort && scene.last_sort_vp != Some(vp.to_cols_array()) {
             scene.cpu_sorter.preserve_subpixel = scene.light_bake.uses_energy();
+            let cpu_mask: Option<&[u32]> = if let Some(ref lod_data) = scene.lod_data {
+                let base_mask = if self.importance_enabled {
+                    Some(scene.importance_mask.as_slice())
+                } else {
+                    None
+                };
+                let (n_active, _) = rmesh_viewer_core::lod::eval_lod_cut_cpu(
+                    lod_data,
+                    pos,
+                    lod_tau,
+                    base_mask,
+                    &mut scene.lod_active_mask,
+                );
+                scene.lod_active_count = n_active;
+                Some(&scene.lod_active_mask)
+            } else if self.importance_enabled {
+                Some(&scene.importance_mask)
+            } else {
+                None
+            };
             scene.visible_count = scene.cpu_sorter.cull_and_sort_projected(
                 &scene.arrays.vertices,
                 &scene.arrays.indices,
                 &scene.arrays.circumdata,
                 self.camera.position,
                 vp,
-                if self.importance_enabled {
-                    Some(&scene.importance_mask)
-                } else {
-                    None
-                },
+                cpu_mask,
                 [w, h],
             );
 
@@ -628,6 +653,26 @@ impl WebViewer {
         }
 
         if self.show_scene && !self.shell_only {
+            if let Some(ref mut lod_cut) = scene.lod_cut {
+                let ran = lod_cut.record(&self.queue, &mut encoder2, pos, lod_tau);
+                if ran && self.use_gpu_sort {
+                    if let Some(ref lod_data) = scene.lod_data {
+                        let base_mask = if self.importance_enabled {
+                            Some(scene.importance_mask.as_slice())
+                        } else {
+                            None
+                        };
+                        let (n_active, _) = rmesh_viewer_core::lod::eval_lod_cut_cpu(
+                            lod_data,
+                            pos,
+                            lod_tau,
+                            base_mask,
+                            &mut scene.lod_active_mask,
+                        );
+                        scene.lod_active_count = n_active;
+                    }
+                }
+            }
             record_compute_interval_project(
                 &mut encoder2,
                 &self.pipelines,
@@ -661,7 +706,7 @@ impl WebViewer {
                         0,
                         &scene.buffers.sort_values,
                         0,
-                        scene.tet_count as u64 * 4,
+                        scene.active_cap as u64 * 4,
                     );
                 }
             } else {
@@ -1160,6 +1205,45 @@ impl WebViewer {
         self.set_shell_enabled(shell);
         self.set_importance_enabled(importance);
         self.set_importance_threshold(threshold);
+        self.quality_knob = preset.to_quality_knob();
+        if let Some(scene) = &mut self.scene {
+            scene.last_sort_vp = None;
+        }
+    }
+
+    pub fn set_quality_knob(&mut self, value: f32) {
+        if !value.is_finite() || self.vertex_grab.is_some() {
+            return;
+        }
+        self.quality_knob = value.clamp(0.0, 1.0);
+        if self.use_gpu_sort {
+            let sort = rmesh_viewer_core::quality::sort_mode_for_quality(self.quality_knob);
+            self.set_sort_mode(match sort {
+                SortMode::Cpu => "cpu",
+                SortMode::Gpu16 => "gpu16",
+                SortMode::Gpu32 => "gpu",
+            });
+        }
+        if let Some(scene) = &mut self.scene {
+            scene.last_sort_vp = None;
+        }
+    }
+
+    pub fn quality_knob(&self) -> f32 { self.quality_knob }
+
+    pub fn has_lod(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.lod_cut.is_some())
+    }
+
+    pub fn lod_base_tets(&self) -> u32 {
+        self.scene
+            .as_ref()
+            .and_then(|s| s.lod_cut.as_ref())
+            .map_or(0, |l| l.base_tet_count)
+    }
+
+    pub fn lod_active_tets(&self) -> u32 {
+        self.scene.as_ref().map_or(0, |s| s.lod_active_count)
     }
 
     pub fn quality_preset(&self) -> String {
@@ -1192,7 +1276,7 @@ impl WebViewer {
             if enabled && scene.gpu_sort.is_none() {
                 let state = rmesh_sort::RadixSortState::new(
                     &self.device,
-                    scene.tet_count.next_power_of_two(),
+                    scene.active_cap.next_power_of_two(),
                     self.sort_bits,
                     1,
                     rmesh_sort::SortBackend::Basic,
@@ -1213,11 +1297,15 @@ impl WebViewer {
             } else {
                 vec![u32::MAX; scene.importance_mask.len()]
             };
-            self.queue.write_buffer(
-                &scene.buffers.tet_visibility,
-                0,
-                bytemuck::cast_slice(&mask),
-            );
+            if let Some(ref mut lod_cut) = scene.lod_cut {
+                lod_cut.update_base_mask(&self.queue, &mask);
+            } else {
+                self.queue.write_buffer(
+                    &scene.buffers.tet_visibility,
+                    0,
+                    bytemuck::cast_slice(&mask),
+                );
+            }
             scene.last_sort_vp = None;
         }
     }
@@ -1228,16 +1316,23 @@ impl WebViewer {
         }
         self.importance_threshold = threshold.clamp(0.001, 0.3);
         if let Some(scene) = &mut self.scene {
-            scene.importance_mask = rmesh_viewer_core::importance::build_mask(
+            let base_tets = scene.base_tet_count as usize;
+            let (mut mask, kept, _) = rmesh_viewer_core::importance::build_mask(
                 &scene.importance_scores,
                 &scene.max_od,
                 self.importance_threshold,
-                scene.tet_count as usize,
-            )
-            .0;
-        }
-        if let Some(scene) = &mut self.scene {
-            scene.importance_kept = scene.importance_mask.iter().map(|v| v.count_ones()).sum();
+                base_tets,
+            );
+            let full_words = (scene.tet_count as usize + 31) / 32;
+            if mask.len() < full_words {
+                // Keep coarse LOD slots enabled in the base mask; LodCut gates them.
+                if base_tets % 32 != 0 {
+                    mask[base_tets / 32] |= !((1u32 << (base_tets % 32)) - 1);
+                }
+                mask.resize(full_words, u32::MAX);
+            }
+            scene.importance_mask = mask;
+            scene.importance_kept = kept as u32;
         }
         self.set_importance_enabled(self.importance_enabled);
     }
@@ -1612,7 +1707,7 @@ impl WebViewer {
             let faces = rmesh_viewer_core::flare::extract_boundary_faces_adj(
                 &scene.neighbors,
                 &scene.opacity,
-                scene.tet_count as usize,
+                scene.base_tet_count as usize,
                 self.shell_threshold,
                 self.shell_erosion,
             );
@@ -1742,7 +1837,22 @@ impl WebViewer {
         }
 
         let material_min_t = pbr.as_ref().and_then(|p|p.render_min_t).unwrap_or(0.0);
-        let buffers = SceneBuffers::upload(&self.device, &self.queue, &scene_data);
+        let active_cap = pbr
+            .as_ref()
+            .and_then(|p| p.lod.as_ref())
+            .map_or(tet_count, |l| l.max_active_tets.min(tet_count).max(1));
+        let buffers = SceneBuffers::upload_with_active_cap(
+            &self.device,
+            &self.queue,
+            &scene_data,
+            active_cap,
+        );
+        let lod_data = pbr.as_ref().and_then(|p| p.lod.clone());
+        let mut lod_cut = lod_data
+            .as_ref()
+            .map(|l| rmesh_viewer_core::lod::LodCut::new(&self.device, l, &buffers.tet_visibility, tet_count));
+        let lod_active_count = lod_cut.as_ref().map_or(tet_count, |l| l.base_tet_count);
+        let lod_active_mask = vec![0u32; (tet_count as usize + 31) / 32];
 
         let (mut material, sh_coeffs_buf) = rmesh_viewer_core::light_bake::upload_material(
             &self.device,
@@ -1767,43 +1877,56 @@ impl WebViewer {
         self.interaction.set_selected(None);
         self.last_frame = web_time::Instant::now();
 
+        let base_tet_count = lod_cut.as_ref().map_or(tet_count, |l| l.base_tet_count);
+        let base_tets = base_tet_count as usize;
         let opacity = rmesh_viewer_core::flare::tet_alphas(
             &scene_data.vertices,
             &scene_data.indices,
             &scene_data.densities,
-            tet_count as usize,
+            base_tets,
         );
         let neighbors = light_bake.adjacency().to_vec();
         let max_od = rmesh_viewer_core::importance::tet_max_od(
             &scene_data.vertices,
             &scene_data.indices,
             &scene_data.densities,
-            tet_count as usize,
+            base_tets,
         );
         let scores = rmesh_viewer_core::importance::weight_bound(
             &neighbors,
             &opacity,
             &max_od,
-            tet_count as usize,
+            base_tets,
         );
-        let (importance_mask, kept, _) = rmesh_viewer_core::importance::build_mask(
+        let (mut importance_mask, kept, _) = rmesh_viewer_core::importance::build_mask(
             &scores,
             &max_od,
             self.importance_threshold,
-            tet_count as usize,
+            base_tets,
         );
-        log::info!("Importance culling keeps {kept}/{tet_count} tets");
+        let full_words = (tet_count as usize + 31) / 32;
+        if importance_mask.len() < full_words {
+            if base_tets % 32 != 0 {
+                importance_mask[base_tets / 32] |= !((1u32 << (base_tets % 32)) - 1);
+            }
+            importance_mask.resize(full_words, u32::MAX);
+        }
+        log::info!("Importance culling keeps {kept}/{base_tet_count} base tets (pool={tet_count})");
         if self.importance_enabled {
-            self.queue.write_buffer(
-                &buffers.tet_visibility,
-                0,
-                bytemuck::cast_slice(&importance_mask),
-            );
+            if let Some(ref mut lc) = lod_cut {
+                lc.update_base_mask(&self.queue, &importance_mask);
+            } else {
+                self.queue.write_buffer(
+                    &buffers.tet_visibility,
+                    0,
+                    bytemuck::cast_slice(&importance_mask),
+                );
+            }
         }
         let faces = rmesh_viewer_core::flare::extract_boundary_faces_adj(
             &neighbors,
             &opacity,
-            tet_count as usize,
+            base_tets,
             self.shell_threshold,
             self.shell_erosion,
         );
@@ -1921,6 +2044,12 @@ impl WebViewer {
             last_sort_vp: None,
             visible_count: 0,
             gpu_sort: None,
+            active_cap,
+            base_tet_count,
+            lod_cut,
+            lod_data,
+            lod_active_mask,
+            lod_active_count,
         });
         #[cfg(target_arch = "wasm32")]
         if self.use_gpu_sort {

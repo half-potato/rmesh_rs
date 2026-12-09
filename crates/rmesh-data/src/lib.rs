@@ -173,15 +173,42 @@ fn validate_tagged_header(data: &[u8], p: usize) -> bool {
     dtype < 16 && shape_rank <= 8
 }
 
-/// Sparse entry-face linear UNORM8 albedo textures for fixed tetrahedral scenes.
+/// Sparse entry-face linear UNORM8 albedo (+ optional material & normal) textures for fixed tetrahedral scenes.
 #[derive(Clone, Debug)]
 pub struct FaceTextureData {
     /// Per-active-tet face chart IDs [M × 4] i32 (-1 = unallocated face).
     pub face_ids: Vec<i32>,
     /// Packed chart headers [F × 2] i32: (site_offset, resolution).
     pub charts: Vec<i32>,
-    /// Packed UNORM8 linear RGB8 texels [S] u32: r | (g << 8) | (b << 16).
+    /// Packed UNORM8 texels [S] u32: r | (g << 8) | (b << 16) | (rough_u8 << 24).
+    /// Byte 3 holds quantized roughness `(r - 0.04) / 0.96` when `material_f0_retro8` is non-empty, else 0.
     pub albedo_rgb8: Vec<u32>,
+    /// Optional packed UNORM8×4 [S] u32: f0_r | (f0_g << 8) | (f0_b << 16) | (retro << 24).
+    /// Empty for legacy 6-channel albedo-only exports.
+    pub material_f0_retro8: Vec<u32>,
+    /// Optional packed outward normal residual [S] u32: dnx | (dny << 8) | (dnz << 16),
+    /// where each byte decodes as `(u - 128) / 127.0` (exact zero at 128).
+    /// Empty when normal maps are absent.
+    pub normal_dn8: Vec<u32>,
+}
+
+/// Spatially-adaptive Progressive Delaunay DAG LOD hierarchy.
+/// Every runtime cut evaluated via the stateless monotonic node rule is provably a valid
+/// 3D Delaunay triangulation `Delaunay(V_cut)` preserving the Empty Circumsphere Theorem.
+#[derive(Clone, Debug)]
+pub struct LodData {
+    /// Number of base `D_0` active tets at pool indices `0..base_tet_count`.
+    pub base_tet_count: u32,
+    /// Upper bound on active tets in any cut (for sizing dynamic sort/interval buffers).
+    pub max_active_tets: u32,
+    /// Number of collapse nodes `K`.
+    pub num_nodes: u32,
+    /// Number of stacked independent-set DAG levels.
+    pub num_levels: u32,
+    /// Per-node `[cx, cy, cz, radius, eff_err]` (`K` entries).
+    pub nodes: Vec<[f32; 5]>,
+    /// Per-pool-tet `[birth_node, death_node]` (`M_pool` entries, `-1` if none).
+    pub tet_bd: Vec<[i32; 2]>,
 }
 
 /// PBR material data loaded from tagged .rmesh extension sections.
@@ -198,6 +225,8 @@ pub struct PbrData {
     pub empty_indices: Vec<u32>,
     /// Optional sparse entry-face albedo texture atlas.
     pub face_textures: Option<FaceTextureData>,
+    /// Optional Progressive Delaunay DAG LOD hierarchy.
+    pub lod: Option<LodData>,
     /// Per-tet roughness [M] f32 (pre-activated sigmoid).
     pub roughness: Vec<f32>,
     /// Per-tet specular features [M × 4] f32 (pre-activated tanh).
@@ -540,6 +569,7 @@ fn parse_rmesh(data: &[u8]) -> Result<(SceneData, ShCoeffs, Option<PbrData>)> {
         pbr.render_min_t = Some(energy.min_t);
         pbr.empty_indices = energy.empty_indices;
         pbr.face_textures = energy.face_textures;
+        pbr.lod = energy.lod;
         // Existing runtime APIs expect vertex_normals. Both names refer to
         // geometric normals for compact energy assets; only one is serialized.
         if compact { pbr.vertex_normals = pbr.geom_normals.clone(); }
@@ -745,6 +775,7 @@ fn parse_tagged_extensions(
             render_min_t: None,
             empty_indices: Vec::new(),
             face_textures: None,
+            lod: None,
             roughness,
             env_feature,
             albedo,

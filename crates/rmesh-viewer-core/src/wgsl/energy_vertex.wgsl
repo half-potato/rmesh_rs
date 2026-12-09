@@ -7,7 +7,7 @@
 //   and 5-probe cubemaps packed as RGB9E5 (32 B/vert).
 // - `shade_corners` uses scalarized 4-corner evaluation with 16-byte `vec4u` index/radiance I/O,
 //   keeping every cell's diffuse/specular closure 100% consistent with its own exported material.
-struct Frame { eye:vec4f, probe:vec4f, counts:vec4u, components:vec4f, probes:array<vec4f,5>, influence:vec4f }
+struct Frame { eye:vec4f, probe:vec4f, counts:vec4u, components:vec4f, probes:array<vec4f,5>, influence:vec4f, trace_counts:vec4u }
 struct Lamp { position:vec4f, color:vec4f, direction:vec4f }
 struct BakeSnapshot { offset:u32,count:u32,lights:u32,tet_count:u32,control:vec4u,lamps:array<Lamp,16> }
 struct Material { albedo:vec3f,roughness:f32,f0:vec3f,retro:f32 }

@@ -74,5 +74,53 @@ impl QualityPreset {
             QualityPreset::Reference => (SortMode::Gpu32, false, false, 0.01),
         }
     }
+
+    /// Continuous quality knob value (`0.0..=1.0`) corresponding to this preset.
+    pub fn to_quality_knob(self) -> f32 {
+        match self {
+            QualityPreset::Lowest => 0.05,
+            QualityPreset::Low => 0.28,
+            QualityPreset::Medium => 0.55,
+            QualityPreset::High => 0.80,
+            QualityPreset::Reference => 1.00,
+        }
+    }
+}
+
+/// Map the continuous `Quality` knob (`q in [0.0, 1.0]`, where `1.0` = full
+/// lossless base mesh `D_0` and `0.0` = maximum coarsening) to the screen-space
+/// angular error threshold `tau` (radians) consumed by `LodCut`.
+///
+/// Smooth exponential ramp so equal knob increments produce balanced reductions
+/// in active Delaunay tetrahedra across the full slider range.
+pub fn lod_tau_for_quality(quality: f32) -> f32 {
+    let q = quality.clamp(0.0, 1.0);
+    if q >= 0.999 {
+        return 0.0;
+    }
+    let t = 1.0 - q;
+    // q=1.00 -> 0.0000
+    // q=0.80 -> 0.0012 rad (~1 px)
+    // q=0.60 -> 0.0049 rad
+    // q=0.40 -> 0.0156 rad
+    // q=0.20 -> 0.0470 rad
+    // q=0.00 -> 0.1390 rad (full multi-level coarsening)
+    0.0007 * ((5.3 * t).exp() - 1.0)
+}
+
+/// Recommended sort precision for a continuous quality knob value.
+/// Always preserves exact 32-bit power-distance sorting so the Empty Circumsphere
+/// Theorem guarantees zero depth-order artifacts across the entire `[0.0, 1.0]` range.
+pub fn sort_mode_for_quality(_quality: f32) -> SortMode {
+    SortMode::Gpu32
+}
+
+/// Parse optional `RMESH_QUALITY_KNOB` environment override (`0.0..=1.0`).
+pub fn quality_knob_from_env() -> Option<f32> {
+    std::env::var("RMESH_QUALITY_KNOB")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
 }
 

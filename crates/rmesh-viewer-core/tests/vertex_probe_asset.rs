@@ -616,30 +616,48 @@ fn render_hdri_matched_views() {
             .await
             .expect("GPU device");
 
+        let max_active = pbr
+            .lod
+            .as_ref()
+            .map_or(scene.tet_count, |l| l.max_active_tets);
         let gbuf_fmt = rmesh_render::GBufferFormats {
             color: wgpu::TextureFormat::Rgba16Float,
             ..Default::default()
         };
-        let zero_base_colors = vec![0.5f32; scene.tet_count as usize * 3];
-        let (buffers, mut material, pipelines, targets, compute_bg, _render_bg) =
-            rmesh_render::setup_forward_with_formats(
-                &device,
-                &queue,
-                &scene,
-                &zero_base_colors,
-                &scene.color_grads,
-                w,
-                h,
-                gbuf_fmt,
-            );
-        let (uploaded, _sh_buf) = rmesh_viewer_core::light_bake::upload_material(
+        let buffers = rmesh_data::SceneBuffers::upload_with_active_cap(
+            &device,
+            &queue,
+            &scene,
+            max_active,
+        );
+        let pipelines = rmesh_render::ForwardPipelines::new(&device, gbuf_fmt);
+        let targets = rmesh_render::RenderTargets::new_color_only(&device, w, h, gbuf_fmt);
+        let (_dummy_hiz_tex_for_cbg, dummy_hiz_view_for_cbg) =
+            rmesh_render::dummy_shell_hiz(&device, &queue);
+        let (material, sh_buf_for_cbg) = rmesh_viewer_core::light_bake::upload_material(
             &device,
             &queue,
             &scene,
             Some(&pbr),
             &buffers,
         );
-        material = uploaded;
+        let compute_bg = rmesh_render::create_compute_bind_group(
+            &device,
+            &pipelines,
+            &buffers,
+            &material,
+            &sh_buf_for_cbg,
+            &dummy_hiz_view_for_cbg,
+        );
+        let mut lod_cut = pbr.lod.as_ref().map(|l| {
+            rmesh_viewer_core::lod::LodCut::new(&device, l, &buffers.tet_visibility, scene.tet_count)
+        });
+        let lod_stats_rb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_lod_stats_rb"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         let mut ci_pipelines =
             rmesh_render::ComputeIntervalPipelines::new(&device, gbuf_fmt);
         let mut bake = rmesh_viewer_core::light_bake::LightBake::new(
@@ -652,12 +670,15 @@ fn render_hdri_matched_views() {
         );
         bake.configure_interval(&device, &mut ci_pipelines);
 
-        let n_pow2 = scene.tet_count.next_power_of_two();
+        let n_pow2 = max_active.next_power_of_two();
         let sort_pipelines =
-            rmesh_sort::RadixSortPipelines::new(&device, 1, rmesh_sort::SortBackend::Basic);
+            rmesh_sort::RadixSortPipelines::new(&device, 1, rmesh_sort::SortBackend::Drs);
         let sort_state =
-            rmesh_sort::RadixSortState::new(&device, n_pow2, 32, 1, rmesh_sort::SortBackend::Basic);
+            rmesh_sort::RadixSortState::new(&device, n_pow2, 32, 1, rmesh_sort::SortBackend::Drs);
         sort_state.upload_configs(&queue);
+        let sort_state_16 =
+            rmesh_sort::RadixSortState::new(&device, n_pow2, 16, 1, rmesh_sort::SortBackend::Drs);
+        sort_state_16.upload_configs(&queue);
 
         let gen_bg_a = rmesh_render::create_compute_interval_gen_bind_group(
             &device,
@@ -671,6 +692,19 @@ fn render_hdri_matched_views() {
             &buffers,
             &material,
             sort_state.values_b(),
+        );
+        let gen_bg_a_16 = rmesh_render::create_compute_interval_gen_bind_group(
+            &device,
+            &ci_pipelines,
+            &buffers,
+            &material,
+        );
+        let gen_bg_b_16 = rmesh_render::create_compute_interval_gen_bind_group_with_sort_values(
+            &device,
+            &ci_pipelines,
+            &buffers,
+            &material,
+            sort_state_16.values_b(),
         );
         let ci_render_bg =
             rmesh_render::create_compute_interval_render_bind_group(&device, &ci_pipelines, &buffers);
@@ -720,177 +754,242 @@ fn render_hdri_matched_views() {
             eprintln!("HDRI+SkyAO init bake: {:.3}s", t_init.elapsed().as_secs_f64());
         }
 
-        let mut csv = String::from("name,ms\n");
-        for cam in &cams {
-            // Exact COLMAP pinhole projection matching rmesh_render's clip convention:
-            //   ndc_x = (2*fx/W)*(x/z) + (2*cx/W - 1)
-            //   ndc_y = -(2*fy/H)*(y/z) + (1 - 2*cy/H)
-            //   ndc_z = far/(far-near) * (z - near) / z,  clip_w = z
-            let r_w2c = cam.c2w.transpose();
-            let t_w2c = -(r_w2c * cam.pos);
-            let w2c = Mat4::from_cols(
-                Vec4::new(r_w2c.col(0).x, r_w2c.col(0).y, r_w2c.col(0).z, 0.0),
-                Vec4::new(r_w2c.col(1).x, r_w2c.col(1).y, r_w2c.col(1).z, 0.0),
-                Vec4::new(r_w2c.col(2).x, r_w2c.col(2).y, r_w2c.col(2).z, 0.0),
-                Vec4::new(t_w2c.x, t_w2c.y, t_w2c.z, 1.0),
-            );
-            let [fx, fy, cx, cy] = cam.intrinsics;
-            let wf = w as f32;
-            let hf = h as f32;
-            let near = cam.near;
-            let far = cam.far;
-            let a = far / (far - near);
-            let b = -far * near / (far - near);
-            let proj = Mat4::from_cols(
-                Vec4::new(2.0 * fx / wf, 0.0, 0.0, 0.0),
-                Vec4::new(0.0, -2.0 * fy / hf, 0.0, 0.0),
-                Vec4::new(2.0 * cx / wf - 1.0, 1.0 - 2.0 * cy / hf, a, 1.0),
-                Vec4::new(0.0, 0.0, b, 0.0),
-            );
-            let vp = proj * w2c;
+        let quality_levels: Vec<f32> = if let Ok(s) = std::env::var("RMESH_QUALITY_SWEEP") {
+            s.split(',')
+                .filter_map(|x| x.trim().parse::<f32>().ok())
+                .map(|q| q.clamp(0.0, 1.0))
+                .collect()
+        } else {
+            vec![rmesh_viewer_core::quality::quality_knob_from_env().unwrap_or(1.0)]
+        };
+        let multi_q = quality_levels.len() > 1;
+        let bench_iters: usize = std::env::var("RMESH_BENCH_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3)
+            .max(1);
 
-            let mut uniforms = rmesh_render::make_uniforms(
-                vp,
-                cam.c2w,
-                cam.intrinsics,
-                cam.pos,
-                wf,
-                hf,
-                scene.tet_count,
-                0,
-                16,
-                0.0,
-                0,
-                near,
-                far,
-            );
-            uniforms.min_t = pbr.render_min_t.unwrap_or(0.0);
-            queue.write_buffer(&buffers.uniforms, 0, bytemuck::bytes_of(&uniforms));
-
-            let prims: Vec<rmesh_interact::Primitive> = if use_flash {
-                let mut l = rmesh_viewer_core::light_bake::default_light(&scene);
-                l.transform.position = cam.pos;
-                l.color = Some([1.0, 1.0, 1.0, flash_power]);
-                vec![l]
+        let mut csv = String::from("name,quality,tau,active_tets,ms\n");
+        for &q_val in &quality_levels {
+            let tau = rmesh_viewer_core::quality::lod_tau_for_quality(q_val);
+            let use_16bit = false;
+            let q_subdir = if multi_q {
+                let d = out_dir.join(format!("q_{:03}", (q_val * 100.0).round() as u32));
+                std::fs::create_dir_all(&d).unwrap();
+                d
             } else {
-                Vec::new()
+                out_dir.clone()
             };
-            if use_flash {
-                for _ in 0..512 {
-                    let mut enc = device.create_command_encoder(&Default::default());
-                    bake.record(&queue, &mut enc, &material, &prims, cam.pos.to_array());
-                    queue.submit([enc.finish()]);
-                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-                    if bake.ready() {
-                        break;
+            for cam in &cams {
+                // Exact COLMAP pinhole projection matching rmesh_render's clip convention:
+                //   ndc_x = (2*fx/W)*(x/z) + (2*cx/W - 1)
+                //   ndc_y = -(2*fy/H)*(y/z) + (1 - 2*cy/H)
+                //   ndc_z = far/(far-near) * (z - near) / z,  clip_w = z
+                let r_w2c = cam.c2w.transpose();
+                let t_w2c = -(r_w2c * cam.pos);
+                let w2c = Mat4::from_cols(
+                    Vec4::new(r_w2c.col(0).x, r_w2c.col(0).y, r_w2c.col(0).z, 0.0),
+                    Vec4::new(r_w2c.col(1).x, r_w2c.col(1).y, r_w2c.col(1).z, 0.0),
+                    Vec4::new(r_w2c.col(2).x, r_w2c.col(2).y, r_w2c.col(2).z, 0.0),
+                    Vec4::new(t_w2c.x, t_w2c.y, t_w2c.z, 1.0),
+                );
+                let [fx, fy, cx, cy] = cam.intrinsics;
+                let wf = w as f32;
+                let hf = h as f32;
+                let near = cam.near;
+                let far = cam.far;
+                let a = far / (far - near);
+                let b = -far * near / (far - near);
+                let proj = Mat4::from_cols(
+                    Vec4::new(2.0 * fx / wf, 0.0, 0.0, 0.0),
+                    Vec4::new(0.0, -2.0 * fy / hf, 0.0, 0.0),
+                    Vec4::new(2.0 * cx / wf - 1.0, 1.0 - 2.0 * cy / hf, a, 1.0),
+                    Vec4::new(0.0, 0.0, b, 0.0),
+                );
+                let vp = proj * w2c;
+
+                let mut uniforms = rmesh_render::make_uniforms(
+                    vp,
+                    cam.c2w,
+                    cam.intrinsics,
+                    cam.pos,
+                    wf,
+                    hf,
+                    scene.tet_count,
+                    0,
+                    16,
+                    0.0,
+                    0,
+                    near,
+                    far,
+                );
+                uniforms.min_t = pbr.render_min_t.unwrap_or(0.0);
+                queue.write_buffer(&buffers.uniforms, 0, bytemuck::bytes_of(&uniforms));
+
+                let prims: Vec<rmesh_interact::Primitive> = if use_flash {
+                    let mut l = rmesh_viewer_core::light_bake::default_light(&scene);
+                    l.transform.position = cam.pos;
+                    l.color = Some([1.0, 1.0, 1.0, flash_power]);
+                    vec![l]
+                } else {
+                    Vec::new()
+                };
+                if use_flash {
+                    for _ in 0..512 {
+                        let mut enc = device.create_command_encoder(&Default::default());
+                        bake.record(&queue, &mut enc, &material, &prims, cam.pos.to_array());
+                        queue.submit([enc.finish()]);
+                        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                        if bake.ready() {
+                            break;
+                        }
                     }
                 }
-            }
 
-            let t0 = std::time::Instant::now();
-            let mut encoder = device.create_command_encoder(&Default::default());
-            bake.record(&queue, &mut encoder, &material, &prims, cam.pos.to_array());
-            {
-                let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("matched_clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.color_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-            }
-            rmesh_render::record_sorted_compute_interval_forward_pass(
-                &mut encoder,
-                &device,
-                &pipelines,
-                &ci_pipelines,
-                &sort_pipelines,
-                &sort_state,
-                &buffers,
-                &targets,
-                &compute_bg,
-                &gen_bg_a,
-                &gen_bg_b,
-                &ci_render_bg,
-                &ci_convert_bg,
-                scene.tet_count,
-                &queue,
-                &depth_view,
-                Some(&hw_compute_bg),
-                None,
-                false,
-                false,
-                None,
-            );
-            queue.submit([encoder.finish()]);
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            csv.push_str(&format!("{},{ms:.2}\n", cam.name));
-            eprintln!("  rendered {} ({w}x{h}) in {ms:.2} ms", cam.name);
-
-            let row_bytes = (w * 8 + 255) & !255;
-            let readback = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("matched_readback"),
-                size: (row_bytes * h) as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let mut enc = device.create_command_encoder(&Default::default());
-            enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &targets.color_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &readback,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row_bytes),
-                        rows_per_image: Some(h),
-                    },
-                },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            );
-            queue.submit([enc.finish()]);
-            let slice = readback.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).unwrap(); });
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            rx.recv().unwrap().unwrap();
-            let raw = slice.get_mapped_range();
-            let mut img = vec![[0.0f32; 4]; (w * h) as usize];
-            for row in 0..h as usize {
-                let src = &raw[row * row_bytes as usize..row * row_bytes as usize + w as usize * 8];
-                let halves: &[u16] = bytemuck::cast_slice(src);
-                for col in 0..w as usize {
-                    img[row * w as usize + col] = [
-                        half::f16::from_bits(halves[col * 4]).to_f32(),
-                        half::f16::from_bits(halves[col * 4 + 1]).to_f32(),
-                        half::f16::from_bits(halves[col * 4 + 2]).to_f32(),
-                        half::f16::from_bits(halves[col * 4 + 3]).to_f32(),
-                    ];
+                // Warm up camera shading + LOD cut once, then measure steady-state frame time
+                let mut active_tets = pbr.lod.as_ref().map_or(scene.tet_count, |l| l.base_tet_count);
+                {
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    bake.record(&queue, &mut enc, &material, &prims, cam.pos.to_array());
+                    if let Some(ref mut lc) = lod_cut {
+                        lc.mark_dirty();
+                        lc.record(&queue, &mut enc, cam.pos.to_array(), tau);
+                        enc.copy_buffer_to_buffer(&lc.stats_buf, 0, &lod_stats_rb, 0, 16);
+                    }
+                    queue.submit([enc.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if lod_cut.is_some() {
+                        let s = lod_stats_rb.slice(..);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        s.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).unwrap(); });
+                        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                        rx.recv().unwrap().unwrap();
+                        let view = s.get_mapped_range();
+                        let words: &[u32] = bytemuck::cast_slice(&view);
+                        active_tets = words[0];
+                        drop(view);
+                        lod_stats_rb.unmap();
+                    }
                 }
+
+                let (cur_sort, cur_ga, cur_gb) = if use_16bit {
+                    (&sort_state_16, &gen_bg_a_16, &gen_bg_b_16)
+                } else {
+                    (&sort_state, &gen_bg_a, &gen_bg_b)
+                };
+
+                let mut best_ms = f64::INFINITY;
+                for _ in 0..bench_iters {
+                    let t0 = std::time::Instant::now();
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    {
+                        let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("matched_clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &targets.color_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: &depth_view,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                    rmesh_render::record_sorted_compute_interval_forward_pass(
+                        &mut encoder,
+                        &device,
+                        &pipelines,
+                        &ci_pipelines,
+                        &sort_pipelines,
+                        cur_sort,
+                        &buffers,
+                        &targets,
+                        &compute_bg,
+                        cur_ga,
+                        cur_gb,
+                        &ci_render_bg,
+                        &ci_convert_bg,
+                        scene.tet_count,
+                        &queue,
+                        &depth_view,
+                        Some(&hw_compute_bg),
+                        None,
+                        use_16bit,
+                        false,
+                        None,
+                    );
+                    queue.submit([encoder.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    best_ms = best_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let ms = best_ms;
+                csv.push_str(&format!("{},{q_val:.3},{tau:.6},{active_tets},{ms:.2}\n", cam.name));
+                eprintln!(
+                    "  rendered {} q={q_val:.2} (active={active_tets}, {w}x{h}) in {ms:.2} ms ({:.1} FPS)",
+                    cam.name,
+                    1000.0 / ms.max(1e-6)
+                );
+
+                let row_bytes = (w * 8 + 255) & !255;
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("matched_readback"),
+                    size: (row_bytes * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &targets.color_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row_bytes),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                queue.submit([enc.finish()]);
+                let slice = readback.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| { tx.send(r).unwrap(); });
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                rx.recv().unwrap().unwrap();
+                let raw = slice.get_mapped_range();
+                let mut img = vec![[0.0f32; 4]; (w * h) as usize];
+                for row in 0..h as usize {
+                    let src = &raw[row * row_bytes as usize..row * row_bytes as usize + w as usize * 8];
+                    let halves: &[u16] = bytemuck::cast_slice(src);
+                    for col in 0..w as usize {
+                        img[row * w as usize + col] = [
+                            half::f16::from_bits(halves[col * 4]).to_f32(),
+                            half::f16::from_bits(halves[col * 4 + 1]).to_f32(),
+                            half::f16::from_bits(halves[col * 4 + 2]).to_f32(),
+                            half::f16::from_bits(halves[col * 4 + 3]).to_f32(),
+                        ];
+                    }
+                }
+                drop(raw);
+                readback.unmap();
+                let out_path = q_subdir.join(format!("{}.rgba", cam.name));
+                std::fs::write(&out_path, bytemuck::cast_slice(&img)).unwrap();
             }
-            drop(raw);
-            readback.unmap();
-            let out_path = out_dir.join(format!("{}.rgba", cam.name));
-            std::fs::write(&out_path, bytemuck::cast_slice(&img)).unwrap();
         }
         std::fs::write(out_dir.join("timings.csv"), csv).unwrap();
     });

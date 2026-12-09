@@ -8,6 +8,7 @@ pub mod importance;
 pub mod vertices;
 
 pub mod quality;
+pub mod lod;
 
 
 pub mod energy;

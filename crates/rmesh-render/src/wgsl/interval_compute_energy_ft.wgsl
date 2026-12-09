@@ -271,6 +271,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     );
 
     let m = uniforms.tet_count;
+    let m_out = arrayLength(&out_tet_data) / 2u;
     let tot01 = corner_radiance[2u * tet_id];
     let tag0 = tot01.y >> 16u;
     let ft_mask = tag0 & 0xfu;
@@ -330,7 +331,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let opp2 = select(si1, center, front_is_face);
         let opp_packed = opp0 | (opp1 << 2u) | (opp2 << 4u) | (opp0 << 6u);
         out_tet_data[tid] = vec4<f32>(inv_w_min, tet_density, coverage, bitcast<f32>(tet_id));
-        out_tet_data[m + tid] = bitcast<vec4<f32>>(vec4<u32>(opp_packed, 0u, 0u, 0u));
+        out_tet_data[m_out + tid] = bitcast<vec4<f32>>(vec4<u32>(opp_packed, 0u, 0u, 0u));
 
         let base = 2u * m + 4u * ft_slot;
         let d01 = corner_radiance[base];
@@ -368,7 +369,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             b_center[center] = scale[center];
         }
 
-        let extra_base = 10u * m;
+        let extra_base = 10u * m_out;
         let b0 = corner_b_oz(si0, scale[si0]);
         let b1 = corner_b_oz(si1, scale[si1]);
         let b2 = corner_b_oz(si2, scale[si2]);
@@ -431,7 +432,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let opp3 = select(ea.y, eb.x, front_is_a);
         let opp_packed = opp0 | (opp1 << 2u) | (opp2 << 4u) | (opp3 << 6u);
         out_tet_data[tid] = vec4<f32>(inv_w_min, tet_density, coverage, bitcast<f32>(tet_id));
-        out_tet_data[m + tid] = bitcast<vec4<f32>>(vec4<u32>(opp_packed, 0u, 0u, 0u));
+        out_tet_data[m_out + tid] = bitcast<vec4<f32>>(vec4<u32>(opp_packed, 0u, 0u, 0u));
 
         let base = 2u * m + 4u * ft_slot;
         let d01 = corner_radiance[base];
@@ -469,7 +470,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             b_center[eb.y] = tb * scale[eb.y];
         }
 
-        let extra_base = 10u * m;
+        let extra_base = 10u * m_out;
         for (var i = 0u; i < 4u; i++) {
             let vi = sv[i];
             write_vertex_ft(v_base + i, extra_base, ndc_xy[vi], ndc_z[vi], ndc_z[vi], d_oz[vi], d_oz[vi], s_oz[vi], s_oz[vi], corner_b_oz(vi, scale[vi]));
