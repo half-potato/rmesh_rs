@@ -92,11 +92,26 @@ The benchmark tests forward and backward pass performance at various tet counts 
 
 ## Viewer
 
+### Desktop (`rmesh-viewer`)
+
 ```bash
 cargo run -p rmesh-viewer --release -- <input.rmesh>
 ```
 
+Supports `RMESH003` (compact chunked + 2D WebP face-texture atlases) and legacy `RMESH001`/`RMESH002` assets, 14-channel entry-face albedo/material/normal shading, HDRI + dynamic point/spot relighting, and a continuous **`Quality` (`0%–100%`)** slider driving the GPU Progressive Delaunay DAG `LodCut` pass.
+
 Controls: left-drag to orbit, scroll to zoom, Escape to quit.
+
+### Web & Smartphone Streaming (`rmesh-viewer-web`)
+
+`rmesh-viewer-web` compiles to `wasm32-unknown-unknown` (WebGPU) and supports progressive HTTP `Range` (`206 Partial Content`) streaming of `RMESH003` assets:
+- Probes the 32-byte header and manifest, renders the coarsest Tier 0 preview immediately, and streams refinement tiers and 2D WebP face-texture atlases in the background without interrupting camera orbit or lights.
+- Automatically caps streamed tiers to stay within the GPU's `maxStorageBufferBindingSize` (with `Auto / Mobile / Desktop` budget presets) and supports 1-finger orbit + 2-finger pinch-zoom touch controls.
+
+```bash
+# Verify WASM build
+cargo check -p rmesh-viewer-web --target wasm32-unknown-unknown
+```
 
 ## Crate Overview
 
