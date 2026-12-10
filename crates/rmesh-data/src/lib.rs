@@ -17,6 +17,7 @@
 
 mod energy_format;
 pub mod gpu_buffers;
+pub mod rmesh003;
 pub use gpu_buffers::{MaterialBuffers, SceneBuffers, UNIFORMS_BUFFER_SIZE};
 
 use anyhow::{Context, Result};
@@ -244,14 +245,20 @@ pub struct PbrData {
     pub f0_dielectric: Vec<f32>,
 }
 
-/// Load a .rmesh file (gzip-compressed binary).
+/// Load a .rmesh file (RMESH003 chunked, or gzip-compressed RMESH001/RMESH002).
 pub fn load_rmesh(data: &[u8]) -> Result<(SceneData, ShCoeffs, Option<PbrData>)> {
+    if data.starts_with(rmesh003::MAGIC_RMESH003) {
+        return rmesh003::load_rmesh003(data);
+    }
     let decompressed = decompress_gzip(data)?;
     parse_rmesh(&decompressed)
 }
 
 /// Load a raw (uncompressed) .rmesh binary.
 pub fn load_rmesh_raw(data: &[u8]) -> Result<(SceneData, ShCoeffs, Option<PbrData>)> {
+    if data.starts_with(rmesh003::MAGIC_RMESH003) {
+        return rmesh003::load_rmesh003(data);
+    }
     parse_rmesh(data)
 }
 

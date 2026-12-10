@@ -163,6 +163,8 @@ pub struct WebViewer {
     animation_offsets: (usize, usize),
     vertex_grab: Option<VertexGrab>,
     pbd_pipelines: Option<rmesh_pbd::PbdPipelines>,
+    max_storage_buffer_bytes: u64,
+    rmesh003_stream: Option<rmesh_data::rmesh003::Rmesh003Stream>,
 }
 
 /// Render modes share projection, sorting, baked lighting, and compositing.
@@ -349,11 +351,14 @@ impl WebViewer {
             animation_offsets: (0, 0),
             vertex_grab: None,
             pbd_pipelines: None,
+            max_storage_buffer_bytes: adapter_limits.max_storage_buffer_binding_size as u64,
+            rmesh003_stream: None,
         })
     }
 
     /// Load a `.rmesh` file from a `Uint8Array`. Call after construction.
     pub fn load_rmesh(&mut self, data: &[u8]) -> Result<(), JsValue> {
+        self.rmesh003_stream = None;
         let (scene_data, sh_coeffs, pbr) = rmesh_data::load_rmesh(data)
             .or_else(|_| rmesh_data::load_rmesh_raw(data))
             .map_err(|e| format!("parse error: {e}"))?;
@@ -365,8 +370,118 @@ impl WebViewer {
             sh_coeffs.degree,
         );
 
-        self.upload_scene(scene_data, sh_coeffs, pbr);
+        self.upload_scene_inner(scene_data, sh_coeffs, pbr, true);
         Ok(())
+    }
+
+    /// GPU `maxStorageBufferBindingSize` in bytes (used to cap mobile streaming tiers).
+    pub fn max_storage_buffer_bytes(&self) -> f64 {
+        self.max_storage_buffer_bytes as f64
+    }
+
+    /// Parse a 32-byte RMESH003 file header and return JSON with manifest offset & length.
+    pub fn parse_rmesh003_header_json(&self, header_bytes: &[u8]) -> Result<String, JsValue> {
+        let hdr = rmesh_data::rmesh003::parse_header(header_bytes)
+            .map_err(|e| format!("RMESH003 header error: {e}"))?;
+        Ok(format!(
+            "{{\"version\":{},\"flags\":{},\"manifest_off\":{},\"manifest_len\":{},\"manifest_codec\":{}}}",
+            hdr.version, hdr.flags, hdr.manifest_off, hdr.manifest_len, hdr.manifest_codec
+        ))
+    }
+
+    /// Initialize progressive RMESH003 streaming from the 32-byte header and compressed manifest.
+    /// Returns JSON describing tiers, chunks (with exact byte ranges), and recommended max tier
+    /// for this GPU's storage buffer budget.
+    pub fn begin_rmesh003_stream(
+        &mut self,
+        header_bytes: &[u8],
+        manifest_bytes: &[u8],
+        mobile_cap: bool,
+    ) -> Result<String, JsValue> {
+        let hdr = rmesh_data::rmesh003::parse_header(header_bytes)
+            .map_err(|e| format!("RMESH003 header error: {e}"))?;
+        let stream = rmesh_data::rmesh003::Rmesh003Stream::new(&hdr, manifest_bytes)
+            .map_err(|e| format!("RMESH003 manifest error: {e}"))?;
+        let rec_tier = stream.max_tier_for_storage_limit(self.max_storage_buffer_bytes, mobile_cap);
+        let m = &stream.manifest;
+        let mut tiers_json = String::from("[");
+        for (i, td) in m.tiers.iter().enumerate() {
+            if i > 0 {
+                tiers_json.push(',');
+            }
+            tiers_json.push_str(&format!(
+                "{{\"tier_id\":{},\"vert_prefix\":{},\"tet_prefix\":{},\"cut_tets\":{},\"max_active\":{}}}",
+                td.tier_id, td.vert_prefix, td.tet_prefix, td.cut_tets, td.max_active
+            ));
+        }
+        tiers_json.push(']');
+
+        let mut chunks_json = String::from("[");
+        for (i, ch) in m.chunks.iter().enumerate() {
+            if i > 0 {
+                chunks_json.push(',');
+            }
+            chunks_json.push_str(&format!(
+                "{{\"id\":{},\"kind\":{},\"tier\":{},\"offset\":{},\"len\":{},\"raw_len\":{},\"v_count\":{},\"t_count\":{},\"meta0\":{},\"meta1\":{}}}",
+                ch.chunk_id, ch.kind, ch.tier, ch.offset, ch.compressed_len, ch.raw_len,
+                ch.v_count, ch.t_count, ch.meta0, ch.meta1
+            ));
+        }
+        chunks_json.push(']');
+
+        let out = format!(
+            "{{\"flags\":{},\"num_tiers\":{},\"recommended_max_tier\":{},\"total_verts\":{},\"total_tets\":{},\"base_tets\":{},\"max_storage_buffer_bytes\":{},\"tiers\":{},\"chunks\":{}}}",
+            m.flags,
+            m.num_tiers,
+            rec_tier,
+            m.total_verts,
+            m.total_tets,
+            m.base_tets,
+            self.max_storage_buffer_bytes,
+            tiers_json,
+            chunks_json
+        );
+        self.rmesh003_stream = Some(stream);
+        Ok(out)
+    }
+
+    /// Feed one compressed chunk fetched via HTTP `Range` (or sequential stream) into the decoder.
+    pub fn push_rmesh003_chunk(&mut self, chunk_id: u32, compressed_bytes: &[u8]) -> Result<(), JsValue> {
+        let stream = self
+            .rmesh003_stream
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("No active RMESH003 stream"))?;
+        stream
+            .apply_chunk(chunk_id, compressed_bytes)
+            .map_err(|e| JsValue::from_str(&format!("RMESH003 chunk {chunk_id} error: {e}")))
+    }
+
+    /// Assemble and upload all chunks received so far to the GPU.
+    /// Pass `reset_camera = true` for Tier 0 initial frame and `false` for background refinements
+    /// so user orbit/pan/lights stay uninterrupted while detail streams in.
+    pub fn commit_rmesh003_scene(&mut self, reset_camera: bool) -> Result<(), JsValue> {
+        let (scene_data, sh_coeffs, pbr) = {
+            let stream = self
+                .rmesh003_stream
+                .as_ref()
+                .ok_or_else(|| JsValue::from_str("No active RMESH003 stream"))?;
+            stream
+                .build_scene()
+                .map_err(|e| JsValue::from_str(&format!("RMESH003 build error: {e}")))?
+        };
+        log::info!(
+            "Committed RMESH003 progressive tier: {} verts, {} tets (reset_camera={})",
+            scene_data.vertex_count,
+            scene_data.tet_count,
+            reset_camera
+        );
+        self.upload_scene_inner(scene_data, sh_coeffs, pbr, reset_camera);
+        Ok(())
+    }
+
+    /// Release CPU-side RMESH003 staging buffers once progressive streaming finishes.
+    pub fn end_rmesh003_stream(&mut self) {
+        self.rmesh003_stream = None;
     }
 
     /// Load a `.ply` file from a `Uint8Array`.
@@ -1823,17 +1938,29 @@ impl WebViewer {
         sh_coeffs: rmesh_data::ShCoeffs,
         pbr: Option<rmesh_data::PbrData>,
     ) {
+        self.upload_scene_inner(scene_data, sh_coeffs, pbr, true);
+    }
+
+    fn upload_scene_inner(
+        &mut self,
+        scene_data: rmesh_data::SceneData,
+        sh_coeffs: rmesh_data::ShCoeffs,
+        pbr: Option<rmesh_data::PbrData>,
+        reset_camera: bool,
+    ) {
         self.vertex_grab = None;
         let tet_count = scene_data.tet_count;
 
-        // Reset camera to scene start pose
-        let pos = Vec3::new(
-            scene_data.start_pose[0],
-            scene_data.start_pose[1],
-            scene_data.start_pose[2],
-        );
-        if pos.length() > 0.001 {
-            self.camera = Camera::new(pos);
+        // Reset camera to scene start pose on initial load only (preserve user pose during progressive streaming)
+        if reset_camera {
+            let pos = Vec3::new(
+                scene_data.start_pose[0],
+                scene_data.start_pose[1],
+                scene_data.start_pose[2],
+            );
+            if pos.length() > 0.001 {
+                self.camera = Camera::new(pos);
+            }
         }
 
         let material_min_t = pbr.as_ref().and_then(|p|p.render_min_t).unwrap_or(0.0);
@@ -1872,9 +1999,11 @@ impl WebViewer {
             &buffers,
         );
         light_bake.configure_interval(&self.device, &mut self.compute_interval_pipelines);
-        self.flares.clear(&mut self.primitives);
-        self.primitives = vec![default_light(&scene_data)];
-        self.interaction.set_selected(None);
+        if reset_camera || self.primitives.is_empty() {
+            self.flares.clear(&mut self.primitives);
+            self.primitives = vec![default_light(&scene_data)];
+            self.interaction.set_selected(None);
+        }
         self.last_frame = web_time::Instant::now();
 
         let base_tet_count = lod_cut.as_ref().map_or(tet_count, |l| l.base_tet_count);

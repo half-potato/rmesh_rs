@@ -35,6 +35,7 @@ log = "0.4"
 env_logger = "0.11"
 half = { version = "2", features = ["bytemuck"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+brotli-decompressor = "5"
 rayon = "1"
 pyo3 = { version = "0.28.2", features = ["extension-module"] }
 numpy = "0.28"
