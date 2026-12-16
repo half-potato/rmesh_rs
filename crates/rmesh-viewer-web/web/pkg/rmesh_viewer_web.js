@@ -117,6 +117,37 @@ export class WebViewer {
         return ret !== 0;
     }
     /**
+     * Initialize progressive RMESH003 streaming from the 32-byte header and compressed manifest.
+     * Returns JSON describing tiers, chunks (with exact byte ranges), and recommended max tier
+     * for this GPU's storage buffer budget.
+     * @param {Uint8Array} header_bytes
+     * @param {Uint8Array} manifest_bytes
+     * @param {boolean} mobile_cap
+     * @returns {string}
+     */
+    begin_rmesh003_stream(header_bytes, manifest_bytes, mobile_cap) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passArray8ToWasm0(header_bytes, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passArray8ToWasm0(manifest_bytes, wasm.__wbindgen_malloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.webviewer_begin_rmesh003_stream(this.__wbg_ptr, ptr0, len0, ptr1, len1, mobile_cap);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
      * Begin a PBD grab at framebuffer coordinates. Returns the picked ID or -1.
      * @param {number} x
      * @param {number} y
@@ -136,6 +167,18 @@ export class WebViewer {
     collision_triangle_count() {
         const ret = wasm.webviewer_collision_triangle_count(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    /**
+     * Assemble and upload all chunks received so far to the GPU.
+     * Pass `reset_camera = true` for Tier 0 initial frame and `false` for background refinements
+     * so user orbit/pan/lights stay uninterrupted while detail streams in.
+     * @param {boolean} reset_camera
+     */
+    commit_rmesh003_scene(reset_camera) {
+        const ret = wasm.webviewer_commit_rmesh003_scene(this.__wbg_ptr, reset_camera);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Create a viewer attached to a `<canvas>` element by its DOM id. Async — must `await` in JS.
@@ -169,6 +212,12 @@ export class WebViewer {
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
+    }
+    /**
+     * Release CPU-side RMESH003 staging buffers once progressive streaming finishes.
+     */
+    end_rmesh003_stream() {
+        wasm.webviewer_end_rmesh003_stream(this.__wbg_ptr);
     }
     /**
      * @param {boolean} commit
@@ -209,12 +258,76 @@ export class WebViewer {
         return ret !== 0;
     }
     /**
+     * @returns {boolean}
+     */
+    has_hdri() {
+        const ret = wasm.webviewer_has_hdri(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {boolean}
+     */
+    has_lod() {
+        const ret = wasm.webviewer_has_lod(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * Returns true if a scene is currently loaded.
      * @returns {boolean}
      */
     has_scene() {
         const ret = wasm.webviewer_has_scene(this.__wbg_ptr);
         return ret !== 0;
+    }
+    /**
+     * @returns {boolean}
+     */
+    hdri_active() {
+        const ret = wasm.webviewer_hdri_active(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {number}
+     */
+    hdri_ao() {
+        const ret = wasm.webviewer_hdri_ao(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {number}
+     */
+    hdri_intensity() {
+        const ret = wasm.webviewer_hdri_intensity(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {string}
+     */
+    hdri_preset() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.webviewer_hdri_preset(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {boolean}
+     */
+    hdri_show_skybox() {
+        const ret = wasm.webviewer_hdri_show_skybox(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {number}
+     */
+    hdri_yaw() {
+        const ret = wasm.webviewer_hdri_yaw(this.__wbg_ptr);
+        return ret;
     }
     /**
      * @returns {boolean}
@@ -302,6 +415,17 @@ export class WebViewer {
         }
     }
     /**
+     * @param {Uint8Array} data
+     */
+    load_hdri_bytes(data) {
+        const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webviewer_load_hdri_bytes(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Load a `.ply` file from a `Uint8Array`.
      * @param {Uint8Array} data
      */
@@ -324,6 +448,28 @@ export class WebViewer {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * @returns {number}
+     */
+    lod_active_tets() {
+        const ret = wasm.webviewer_lod_active_tets(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * @returns {number}
+     */
+    lod_base_tets() {
+        const ret = wasm.webviewer_lod_base_tets(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
+     * GPU `maxStorageBufferBindingSize` in bytes (used to cap mobile streaming tiers).
+     * @returns {number}
+     */
+    max_storage_buffer_bytes() {
+        const ret = wasm.webviewer_max_storage_buffer_bytes(this.__wbg_ptr);
+        return ret;
     }
     /**
      * @param {number} dx
@@ -400,6 +546,31 @@ export class WebViewer {
         wasm.webviewer_pan(this.__wbg_ptr, dx, dy);
     }
     /**
+     * Parse a 32-byte RMESH003 file header and return JSON with manifest offset & length.
+     * @param {Uint8Array} header_bytes
+     * @returns {string}
+     */
+    parse_rmesh003_header_json(header_bytes) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passArray8ToWasm0(header_bytes, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.webviewer_parse_rmesh003_header_json(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * Get primitive count.
      * @returns {number}
      */
@@ -423,6 +594,26 @@ export class WebViewer {
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
         }
+    }
+    /**
+     * Feed one compressed chunk fetched via HTTP `Range` (or sequential stream) into the decoder.
+     * @param {number} chunk_id
+     * @param {Uint8Array} compressed_bytes
+     */
+    push_rmesh003_chunk(chunk_id, compressed_bytes) {
+        const ptr0 = passArray8ToWasm0(compressed_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webviewer_push_rmesh003_chunk(this.__wbg_ptr, chunk_id, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @returns {number}
+     */
+    quality_knob() {
+        const ret = wasm.webviewer_quality_knob(this.__wbg_ptr);
+        return ret;
     }
     /**
      * @returns {string}
@@ -519,6 +710,38 @@ export class WebViewer {
         wasm.webviewer_set_gpu_sort(this.__wbg_ptr, enabled);
     }
     /**
+     * @param {number} ao
+     */
+    set_hdri_ao(ao) {
+        wasm.webviewer_set_hdri_ao(this.__wbg_ptr, ao);
+    }
+    /**
+     * @param {number} intensity
+     */
+    set_hdri_intensity(intensity) {
+        wasm.webviewer_set_hdri_intensity(this.__wbg_ptr, intensity);
+    }
+    /**
+     * @param {string} name
+     */
+    set_hdri_preset(name) {
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.webviewer_set_hdri_preset(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * @param {boolean} show
+     */
+    set_hdri_show_skybox(show) {
+        wasm.webviewer_set_hdri_show_skybox(this.__wbg_ptr, show);
+    }
+    /**
+     * @param {number} yaw_deg
+     */
+    set_hdri_yaw(yaw_deg) {
+        wasm.webviewer_set_hdri_yaw(this.__wbg_ptr, yaw_deg);
+    }
+    /**
      * @param {boolean} enabled
      */
     set_importance_enabled(enabled) {
@@ -557,6 +780,12 @@ export class WebViewer {
      */
     set_light_direction(index, x, y, z) {
         wasm.webviewer_set_light_direction(this.__wbg_ptr, index, x, y, z);
+    }
+    /**
+     * @param {number} value
+     */
+    set_quality_knob(value) {
+        wasm.webviewer_set_quality_knob(this.__wbg_ptr, value);
     }
     /**
      * @param {string} name
@@ -1708,7 +1937,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen__convert__closures_____invoke__h1981f44828827d7f(a, state0.b, arg0, arg1);
+                        return wasm_bindgen__convert__closures_____invoke__h01f05d6a0a33718f(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -2683,13 +2912,13 @@ function __wbg_get_imports() {
             arg0.writeTexture(arg1, arg2, arg3, arg4);
         }, arguments); },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 640, function: Function { arguments: [Externref], shim_idx: 641, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h5099a9b6e995c023, wasm_bindgen__convert__closures_____invoke__h42d2efe72d2a85cc);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 1012, function: Function { arguments: [Externref], shim_idx: 1013, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h594afd44a9608c07, wasm_bindgen__convert__closures_____invoke__had114a560f25c389);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 989, function: Function { arguments: [Externref], shim_idx: 990, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__hbff1e879642c999f, wasm_bindgen__convert__closures_____invoke__h5625310ab6c01d7e);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 1360, function: Function { arguments: [Externref], shim_idx: 1361, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h4d0c43cef41e8c3a, wasm_bindgen__convert__closures_____invoke__h51aad24ce99c3eec);
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0) {
@@ -2753,19 +2982,19 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen__convert__closures_____invoke__h42d2efe72d2a85cc(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h42d2efe72d2a85cc(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__had114a560f25c389(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__had114a560f25c389(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__h5625310ab6c01d7e(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h5625310ab6c01d7e(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__h51aad24ce99c3eec(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen__convert__closures_____invoke__h51aad24ce99c3eec(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen__convert__closures_____invoke__h1981f44828827d7f(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen__convert__closures_____invoke__h1981f44828827d7f(arg0, arg1, arg2, arg3);
+function wasm_bindgen__convert__closures_____invoke__h01f05d6a0a33718f(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen__convert__closures_____invoke__h01f05d6a0a33718f(arg0, arg1, arg2, arg3);
 }
 
 

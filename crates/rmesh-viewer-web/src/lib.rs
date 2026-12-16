@@ -14,18 +14,21 @@ use rmesh_interact::{InteractEvent, InteractResult, PrimitiveKind};
 use rmesh_render::{
     create_blit_bind_group, create_compute_bind_group, create_compute_interval_gen_bind_group,
     create_compute_interval_indirect_convert_bind_group, create_compute_interval_render_bind_group,
-    create_hw_compute_bind_group, create_render_bind_group, BlitPipeline, ComputeIntervalPipelines,
-    ForwardComputeBindGroups, ForwardHwComputeBindGroups, ForwardPipelines, MaterialBuffers,
-    RenderTargets, SceneBuffers,
+    create_hw_compute_bind_group, create_render_bind_group, create_skybox_blit_bind_group,
+    BlitPipeline, ComputeIntervalPipelines, ForwardComputeBindGroups, ForwardHwComputeBindGroups,
+    ForwardPipelines, MaterialBuffers, RenderTargets, SceneBuffers, SkyboxBlitPipeline,
+    SkyboxBlitUniform,
 };
 use rmesh_render::{
     record_blit, record_compute_interval_after_sort, record_compute_interval_project,
+    record_skybox_blit,
 };
 use rmesh_sort::CpuSorter;
 use rmesh_util::camera::Camera;
 use rmesh_util::shared::{GBufferFormats, Uniforms};
 use rmesh_viewer_core::{
     flare::FlareSystem,
+    hdri::{HdriPreset, HdriSettings},
     light_bake::{default_light, LightBake},
 };
 use std::sync::Arc;
@@ -68,6 +71,7 @@ struct SceneState {
     /// Indirect convert bind group (turns instance_count into a mesh dispatch).
     ci_convert_bg: wgpu::BindGroup,
     blit_bg: wgpu::BindGroup,
+    skybox_blit_bg: Option<wgpu::BindGroup>,
     sh_coeffs_buf: wgpu::Buffer,
     sh_degree: u32,
     tet_count: u32,
@@ -122,6 +126,8 @@ pub struct WebViewer {
     /// would allocate a fresh ~19 MB staging buffer, leaking memory.
     staging_belt: wgpu::util::StagingBelt,
     blit_pipeline: BlitPipeline,
+    skybox_blit_pipeline: SkyboxBlitPipeline,
+    skybox_blit_uniform: wgpu::Buffer,
     shell_pipeline: rmesh_render::ShellPipeline,
     energy_shell_pipeline: rmesh_render::ShellPipeline,
     shell_enabled: bool,
@@ -165,6 +171,8 @@ pub struct WebViewer {
     pbd_pipelines: Option<rmesh_pbd::PbdPipelines>,
     max_storage_buffer_bytes: u64,
     rmesh003_stream: Option<rmesh_data::rmesh003::Rmesh003Stream>,
+    hdri_settings: HdriSettings,
+    hdri_custom_bytes: Option<Vec<u8>>,
 }
 
 /// Render modes share projection, sorting, baked lighting, and compositing.
@@ -272,6 +280,13 @@ impl WebViewer {
         let pipelines = ForwardPipelines::new_baked(&device, formats);
         let compute_interval_pipelines = ComputeIntervalPipelines::new_baked(&device, formats);
         let blit_pipeline = BlitPipeline::new(&device, surface_format);
+        let skybox_blit_pipeline = SkyboxBlitPipeline::new(&device, surface_format);
+        let skybox_blit_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skybox_blit_uniform"),
+            size: std::mem::size_of::<SkyboxBlitUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let targets = RenderTargets::new_color_only(&device, width, height, formats);
 
         let camera = Camera::new(Vec3::new(0.0, 3.0, -2.0));
@@ -329,6 +344,8 @@ impl WebViewer {
             shell_hiz,
             shell_hiz_pipelines,
             blit_pipeline,
+            skybox_blit_pipeline,
+            skybox_blit_uniform,
             targets,
             scene: None,
             primitive_geometry,
@@ -353,6 +370,8 @@ impl WebViewer {
             pbd_pipelines: None,
             max_storage_buffer_bytes: adapter_limits.max_storage_buffer_binding_size as u64,
             rmesh003_stream: None,
+            hdri_settings: HdriSettings::sunset(),
+            hdri_custom_bytes: None,
         })
     }
 
@@ -884,7 +903,20 @@ impl WebViewer {
             }
         }
 
-        record_blit(&mut encoder2, &self.blit_pipeline, &scene.blit_bg, &view);
+        if let Some(ref sky_bg) = scene.skybox_blit_bg {
+            let sky_u = SkyboxBlitUniform {
+                c2w_col0: uniforms.c2w_col0,
+                c2w_col1: uniforms.c2w_col1,
+                c2w_col2: uniforms.c2w_col2,
+                intrinsics: uniforms.intrinsics,
+                screen: [w as f32, h as f32, 0.0, 0.0],
+            };
+            self.queue
+                .write_buffer(&self.skybox_blit_uniform, 0, bytemuck::bytes_of(&sky_u));
+            record_skybox_blit(&mut encoder2, &self.skybox_blit_pipeline, sky_bg, &view);
+        } else {
+            record_blit(&mut encoder2, &self.blit_pipeline, &scene.blit_bg, &view);
+        }
 
         self.staging_belt.finish();
         self.queue.submit(std::iter::once(encoder2.finish()));
@@ -935,10 +967,22 @@ impl WebViewer {
                 &self.shell_hiz.full_view,
             );
         }
-        // Recreate blit bind group since color_view changed
+        // Recreate blit bind groups since color_view changed
         if let Some(scene) = &mut self.scene {
             scene.blit_bg =
                 create_blit_bind_group(&self.device, &self.blit_pipeline, &self.targets.color_view);
+            scene.skybox_blit_bg =
+                scene.light_bake.hdri_skybox_resources().map(|(cube, samp, env_u)| {
+                    create_skybox_blit_bind_group(
+                        &self.device,
+                        &self.skybox_blit_pipeline,
+                        &self.targets.color_view,
+                        cube,
+                        samp,
+                        env_u,
+                        &self.skybox_blit_uniform,
+                    )
+                });
         }
     }
 
@@ -1496,6 +1540,114 @@ impl WebViewer {
             .as_ref()
             .map_or(0, |s| s.light_bake.generation as u32)
     }
+
+    pub fn has_hdri(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.light_bake.uses_energy())
+    }
+
+    pub fn hdri_active(&self) -> bool {
+        self.scene
+            .as_ref()
+            .and_then(|s| s.light_bake.hdri_settings())
+            .is_some_and(|h| h.active_intensity() > 0.0)
+    }
+
+    pub fn hdri_preset(&self) -> String {
+        self.hdri_settings.preset.name().to_string()
+    }
+
+    pub fn set_hdri_preset(&mut self, name: &str) {
+        let Some(preset) = HdriPreset::from_name(name) else {
+            return;
+        };
+        self.hdri_settings.preset = preset;
+        if preset != HdriPreset::Off && self.hdri_settings.intensity <= 0.0 {
+            self.hdri_settings.intensity = 1.0;
+        }
+        self.hdri_custom_bytes = None;
+        if let Some(scene) = &mut self.scene {
+            scene.light_bake.set_hdri_preset(&self.device, &self.queue, preset);
+            scene.light_bake.set_hdri_settings(&self.queue, self.hdri_settings);
+        }
+    }
+
+    pub fn load_hdri_bytes(&mut self, data: &[u8]) -> Result<(), JsValue> {
+        if let Some(scene) = &mut self.scene {
+            if scene.light_bake.uses_energy() {
+                scene
+                    .light_bake
+                    .load_hdri_bytes(&self.device, &self.queue, data)
+                    .map_err(|e| JsValue::from_str(&e))?;
+            } else {
+                rmesh_viewer_core::hdri::decode_rgbe_hdr(data)
+                    .map_err(|e| JsValue::from_str(&e))?;
+            }
+        } else {
+            rmesh_viewer_core::hdri::decode_rgbe_hdr(data).map_err(|e| JsValue::from_str(&e))?;
+        }
+        self.hdri_settings.preset = HdriPreset::Custom;
+        if self.hdri_settings.intensity <= 0.0 {
+            self.hdri_settings.intensity = 1.0;
+        }
+        self.hdri_custom_bytes = Some(data.to_vec());
+        if let Some(scene) = &mut self.scene {
+            scene.light_bake.set_hdri_settings(&self.queue, self.hdri_settings);
+        }
+        Ok(())
+    }
+
+    pub fn hdri_intensity(&self) -> f32 {
+        self.hdri_settings.intensity
+    }
+
+    pub fn set_hdri_intensity(&mut self, intensity: f32) {
+        if !intensity.is_finite() {
+            return;
+        }
+        self.hdri_settings.intensity = intensity.clamp(0.0, 5.0);
+        if let Some(scene) = &mut self.scene {
+            scene.light_bake.set_hdri_settings(&self.queue, self.hdri_settings);
+        }
+    }
+
+    pub fn hdri_yaw(&self) -> f32 {
+        self.hdri_settings.yaw_deg
+    }
+
+    pub fn set_hdri_yaw(&mut self, yaw_deg: f32) {
+        if !yaw_deg.is_finite() {
+            return;
+        }
+        self.hdri_settings.yaw_deg = yaw_deg.rem_euclid(360.0);
+        if let Some(scene) = &mut self.scene {
+            scene.light_bake.set_hdri_settings(&self.queue, self.hdri_settings);
+        }
+    }
+
+    pub fn hdri_ao(&self) -> f32 {
+        self.hdri_settings.ao_strength
+    }
+
+    pub fn set_hdri_ao(&mut self, ao: f32) {
+        if !ao.is_finite() {
+            return;
+        }
+        self.hdri_settings.ao_strength = ao.clamp(0.0, 1.0);
+        if let Some(scene) = &mut self.scene {
+            scene.light_bake.set_hdri_settings(&self.queue, self.hdri_settings);
+        }
+    }
+
+    pub fn hdri_show_skybox(&self) -> bool {
+        self.hdri_settings.show_skybox
+    }
+
+    pub fn set_hdri_show_skybox(&mut self, show: bool) {
+        self.hdri_settings.show_skybox = show;
+        if let Some(scene) = &mut self.scene {
+            scene.light_bake.set_hdri_settings(&self.queue, self.hdri_settings);
+        }
+    }
     pub fn light_parameters(&self, index: usize) -> Vec<f32> {
         self.primitives
             .get(index)
@@ -1990,7 +2142,7 @@ impl WebViewer {
         );
         material.colors = material.base_colors.clone();
 
-        let light_bake = LightBake::new(
+        let mut light_bake = LightBake::new(
             &self.device,
             &self.queue,
             &scene_data,
@@ -1998,10 +2150,27 @@ impl WebViewer {
             pbr.as_ref(),
             &buffers,
         );
+        if light_bake.uses_energy() {
+            if self.hdri_settings.preset == HdriPreset::Custom {
+                if let Some(ref bytes) = self.hdri_custom_bytes {
+                    if let Err(e) = light_bake.load_hdri_bytes(&self.device, &self.queue, bytes) {
+                        log::warn!("Failed to reapply custom HDRI: {e}");
+                    }
+                }
+            } else if self.hdri_settings.preset != HdriPreset::Off {
+                light_bake.set_hdri_preset(&self.device, &self.queue, self.hdri_settings.preset);
+            }
+            light_bake.set_hdri_settings(&self.queue, self.hdri_settings);
+        }
         light_bake.configure_interval(&self.device, &mut self.compute_interval_pipelines);
-        if reset_camera || self.primitives.is_empty() {
+        if reset_camera {
             self.flares.clear(&mut self.primitives);
-            self.primitives = vec![default_light(&scene_data)];
+            let hdri_lit = light_bake.uses_energy() && self.hdri_settings.active_intensity() > 0.0;
+            self.primitives = if hdri_lit {
+                Vec::new()
+            } else {
+                vec![default_light(&scene_data)]
+            };
             self.interaction.set_selected(None);
         }
         self.last_frame = web_time::Instant::now();
@@ -2137,6 +2306,17 @@ impl WebViewer {
             &self.device, &self.pipelines, &buffers, &material, &buffers.sort_values);
         let blit_bg =
             create_blit_bind_group(&self.device, &self.blit_pipeline, &self.targets.color_view);
+        let skybox_blit_bg = light_bake.hdri_skybox_resources().map(|(cube, samp, env_u)| {
+            create_skybox_blit_bind_group(
+                &self.device,
+                &self.skybox_blit_pipeline,
+                &self.targets.color_view,
+                cube,
+                samp,
+                env_u,
+                &self.skybox_blit_uniform,
+            )
+        });
 
         let arrays = Arc::new(scene_data);
         let cpu_sorter = CpuSorter::new(tet_count as usize);
@@ -2153,6 +2333,7 @@ impl WebViewer {
             ci_render_bg,
             ci_convert_bg,
             blit_bg,
+            skybox_blit_bg,
             sh_coeffs_buf,
             sh_degree: 0,
             tet_count,

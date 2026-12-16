@@ -252,6 +252,29 @@
       <label>Torch intensity <input id="torch-intensity" type="range" min="0.1" max="1" step="0.05" value="0.4"
           style="width:90px"> <span id="torch-intensity-val">0.40</span></label><br>
       <div id="bake-status" aria-live="polite"></div>
+      <fieldset id="hdri-panel" style="margin-top:4px; padding:4px 6px; border:1px solid #555; border-radius:4px;">
+        <legend style="font-size:12px;">Environment (HDRI)</legend>
+        <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
+          <select id="hdri-preset" aria-label="HDRI preset" style="font-size:12px;">
+            <option value="sunset" selected>Golden Sunset</option>
+            <option value="studio">Studio Softbox</option>
+            <option value="overcast">Overcast Courtyard</option>
+            <option value="off">Off</option>
+            <option value="custom" disabled>Custom .hdr</option>
+          </select>
+          <button type="button" id="hdri-load-btn">Load .hdr…</button>
+          <input type="file" id="hdri-input" accept=".hdr,.pic" style="display:none" aria-label="Load HDRI">
+        </div>
+        <div id="hdri-controls" style="margin-top:4px; display:flex; flex-direction:column; gap:2px; font-size:12px;">
+          <label>Intensity <input id="hdri-intensity" type="range" min="0" max="5" step="0.05" value="1"
+              style="width:90px; vertical-align:middle;"> <span id="hdri-intensity-val">1.00</span></label>
+          <label>Yaw <input id="hdri-yaw" type="range" min="0" max="360" step="1" value="0"
+              style="width:90px; vertical-align:middle;"> <span id="hdri-yaw-val">0°</span></label>
+          <label>Sky AO <input id="hdri-ao" type="range" min="0" max="1" step="0.05" value="1"
+              style="width:90px; vertical-align:middle;"> <span id="hdri-ao-val">1.00</span></label>
+          <label><input type="checkbox" id="hdri-skybox" checked> Show skybox</label>
+        </div>
+      </fieldset>
       <fieldset id="light-editor" style="display:none; max-width:200px">
         <legend>Selected light</legend>
         <label>X <input id="light-x" type="number" step="0.1" style="width:65px"></label>
@@ -447,6 +470,70 @@
         viewer.set_torch_intensity(v);
         torchVal.textContent = v.toFixed(2);
       });
+
+      const hdriPreset = document.getElementById('hdri-preset');
+      const hdriControls = document.getElementById('hdri-controls');
+      const hdriIntensity = document.getElementById('hdri-intensity');
+      const hdriIntensityVal = document.getElementById('hdri-intensity-val');
+      const hdriYaw = document.getElementById('hdri-yaw');
+      const hdriYawVal = document.getElementById('hdri-yaw-val');
+      const hdriAo = document.getElementById('hdri-ao');
+      const hdriAoVal = document.getElementById('hdri-ao-val');
+      const hdriSkybox = document.getElementById('hdri-skybox');
+      const hdriInput = document.getElementById('hdri-input');
+      const syncHdriUi = () => {
+        const preset = viewer.hdri_preset();
+        hdriPreset.value = preset;
+        hdriControls.style.display = preset === 'off' ? 'none' : 'flex';
+        const inten = viewer.hdri_intensity();
+        hdriIntensity.value = inten.toFixed(2);
+        hdriIntensityVal.textContent = inten.toFixed(2);
+        const yaw = viewer.hdri_yaw();
+        hdriYaw.value = String(Math.round(yaw));
+        hdriYawVal.textContent = Math.round(yaw) + '°';
+        const ao = viewer.hdri_ao();
+        hdriAo.value = ao.toFixed(2);
+        hdriAoVal.textContent = ao.toFixed(2);
+        hdriSkybox.checked = viewer.hdri_show_skybox();
+      };
+      const urlParams = new URLSearchParams(location.search);
+      const hdriParam = urlParams.get('hdri');
+      if (hdriParam) viewer.set_hdri_preset(hdriParam);
+      syncHdriUi();
+      hdriPreset.addEventListener('change', e => {
+        viewer.set_hdri_preset(e.target.value);
+        syncHdriUi();
+      });
+      document.getElementById('hdri-load-btn').addEventListener('click', () => hdriInput.click());
+      hdriInput.addEventListener('change', async e => {
+        const file = e.target.files[0];
+        if (!file) return;
+        try {
+          viewer.load_hdri_bytes(new Uint8Array(await file.arrayBuffer()));
+          syncHdriUi();
+        } catch (err) {
+          status.textContent = 'HDRI load error: ' + err;
+          console.error(err);
+        } finally {
+          hdriInput.value = '';
+        }
+      });
+      hdriIntensity.addEventListener('input', e => {
+        const v = Number(e.target.value);
+        viewer.set_hdri_intensity(v);
+        hdriIntensityVal.textContent = v.toFixed(2);
+      });
+      hdriYaw.addEventListener('input', e => {
+        const v = Number(e.target.value);
+        viewer.set_hdri_yaw(v);
+        hdriYawVal.textContent = Math.round(v) + '°';
+      });
+      hdriAo.addEventListener('input', e => {
+        const v = Number(e.target.value);
+        viewer.set_hdri_ao(v);
+        hdriAoVal.textContent = v.toFixed(2);
+      });
+      hdriSkybox.addEventListener('change', e => viewer.set_hdri_show_skybox(e.target.checked));
       const qualityKnob = document.getElementById('quality-knob');
       const qualityKnobVal = document.getElementById('quality-knob-val');
       const lodInfo = document.getElementById('lod-info');
@@ -667,7 +754,7 @@
         catch (err) { status.textContent = 'Stream error: ' + err; console.error(err); }
       });
 
-      const sample = new URLSearchParams(location.search).get('mesh');
+      const sample = urlParams.get('mesh');
       if (sample) {
         streamUrlInput.value = sample;
         try {
@@ -849,7 +936,8 @@
             timeline.max = viewer.animation_duration();
             if (document.activeElement !== timeline) timeline.value = viewer.animation_time();
             document.getElementById('bake-status').textContent = viewer.bake_ready()
-              ? 'Baked · ambient off' : 'Baking lighting ' + Math.round(viewer.bake_progress() * 100) + '%';
+              ? (viewer.hdri_active() ? 'Baked · HDRI active' : 'Baked · ambient off')
+              : 'Baking lighting ' + Math.round(viewer.bake_progress() * 100) + '%';
             if (primList.children.length !== viewer.primitive_count()) refreshPrimList();
             if (document.getElementById('quality-controls').open) document.getElementById('culling-stats').textContent = `${viewer.shell_face_count().toLocaleString()} shell faces · ${viewer.importance_kept_count().toLocaleString()} tets above threshold`;
             if (document.getElementById('quality-controls').open) document.getElementById('collision-stats').textContent = `${viewer.collision_triangle_count().toLocaleString()} collision triangles`;

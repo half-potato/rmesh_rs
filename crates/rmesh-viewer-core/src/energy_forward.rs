@@ -1203,7 +1203,8 @@ mod tests {
         );
         let camera = Vec3::new(-1., 0., 0.);
         scene.start_pose[..3].copy_from_slice(&camera.to_array());
-        let (positions, _) = probe_positions(&scene, Vec3::ZERO, Vec3::splat(2000.));
+        let (positions, _) =
+            probe_positions(&scene, scene.tet_count as usize, Vec3::ZERO, Vec3::splat(2000.));
         assert_eq!(positions[0], camera);
         for (i, p) in positions.iter().enumerate() {
             assert!(
@@ -1225,11 +1226,11 @@ mod tests {
             vec![0.; 3],
         );
         scene.start_pose[..3].copy_from_slice(&[0.1, 0.1, 0.1]);
-        let p = probe_positions(&scene, Vec3::ZERO, Vec3::ONE).0[0];
+        let p = probe_positions(&scene, scene.tet_count as usize, Vec3::ZERO, Vec3::ONE).0[0];
         assert!(!point_in_cell(&scene, 0, p));
         scene.start_pose[..3].copy_from_slice(&[-1., 0., 0.]);
         assert_eq!(
-            probe_positions(&scene, Vec3::ZERO, Vec3::ONE).0[0],
+            probe_positions(&scene, scene.tet_count as usize, Vec3::ZERO, Vec3::ONE).0[0],
             Vec3::new(-1., 0., 0.)
         );
     }

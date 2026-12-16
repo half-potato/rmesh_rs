@@ -101,6 +101,10 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED REJECTION: ' +
     const skipLoad = params.has('init') || params.has('skipload');
 
     if (!skipLoad) {
+      log('viewer created. has_scene=' + viewer.has_scene() + ' default_hdri=' + viewer.hdri_preset());
+      if (viewer.hdri_preset() !== 'sunset') throw new Error('Expected default web HDRI preset to be sunset, got ' + viewer.hdri_preset());
+      // Disable HDRI before loading so the zero-ambient / single-light assertions below remain deterministic.
+      viewer.set_hdri_preset('off');
       log('fetching test.rmesh...');
       const resp = await fetch(params.get('mesh') || './test.rmesh');
       if (!resp.ok) throw new Error('fetch test.rmesh: HTTP ' + resp.status);
@@ -355,6 +359,14 @@ window.addEventListener('unhandledrejection', e => log('UNHANDLED REJECTION: ' +
       viewer.on_key_down('Delete'); viewer.render(); await device.queue.onSubmittedWorkDone();
       if(viewer.animation_node_count()!==0 || viewer.selected_node()!==-1) throw new Error('Deleting group did not remove descendants and selection');
       if(difference(editedAnimation,await pixels())<0.01) throw new Error('Deleted nodes are still rendered');
+      if (viewer.has_hdri()) {
+        viewer.set_hdri_preset('sunset');
+        await renderBake();
+        if (!viewer.hdri_active()) throw new Error('Golden Sunset HDRI did not activate');
+        const sunsetPixels = await pixels();
+        if (!sunsetPixels.every(Number.isFinite) || peak(sunsetPixels) < 0.01) throw new Error('Golden Sunset HDRI rendered invalid image');
+        viewer.set_hdri_preset('off');
+      }
       log('PASS: baked RGB, zero ambient, light color, spot direction, relight, continuous motion, modeled torch, removal, resize, render modes, vertex grab/cancel/commit/rebake, glTF animation and node edits');
     } else {
       log('?init mode — skipping rmesh load');

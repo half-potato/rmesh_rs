@@ -20,6 +20,16 @@ pub enum HdriPreset {
 }
 
 impl HdriPreset {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Studio => "studio",
+            Self::Overcast => "overcast",
+            Self::Sunset => "sunset",
+            Self::Custom => "custom",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -67,6 +77,15 @@ impl Default for HdriSettings {
 }
 
 impl HdriSettings {
+    /// Golden Sunset environment preset enabled at unit intensity with skybox visible.
+    pub fn sunset() -> Self {
+        Self {
+            preset: HdriPreset::Sunset,
+            intensity: 1.0,
+            ..Self::default()
+        }
+    }
+
     pub fn active_intensity(&self) -> f32 {
         if self.preset == HdriPreset::Off {
             0.0
@@ -841,6 +860,12 @@ mod tests {
             assert_eq!(rgb.len(), 64 * 32 * 3);
             assert!(rgb.iter().all(|v| v.is_finite() && *v >= 0.0));
             assert!(rgb.iter().copied().fold(0.0f32, f32::max) > 1.5);
+            assert_eq!(HdriPreset::from_name(preset.name()), Some(preset));
         }
+        assert_eq!(HdriPreset::from_name(HdriPreset::Off.name()), Some(HdriPreset::Off));
+        let sunset = HdriSettings::sunset();
+        assert_eq!(sunset.preset, HdriPreset::Sunset);
+        assert_eq!(sunset.active_intensity(), 1.0);
+        assert!(sunset.show_skybox);
     }
 }
