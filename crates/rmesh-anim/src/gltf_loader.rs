@@ -10,15 +10,89 @@ use rmesh_interact::PrimitiveKind;
 
 use crate::{
     AnimatedScene, AnimationChannel, AnimationClip, Interpolation, PlaybackState, SceneNode,
-    TargetProperty,
+    SkinData, TargetProperty,
 };
 
+/// Indexed bind-pose mesh data for fast linear-blend skeletal skinning (COLMAP coords).
+#[derive(Debug, Clone)]
+pub struct SkinnedMeshData {
+    pub bind_positions: Vec<[f32; 3]>,
+    pub bind_normals: Vec<[f32; 3]>,
+    pub bind_tangents: Vec<[f32; 4]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+}
+
+impl SkinnedMeshData {
+    /// Evaluate linear-blend skinning for all unique vertices using `joint_mats`
+    /// (`world[joint] * inverse_bind_matrix`), writing transformed `(pos, normal, tangent)`.
+    pub fn skin_into(
+        &self,
+        joint_mats: &[glam::Mat4],
+        out_positions: &mut Vec<[f32; 3]>,
+        out_normals: &mut Vec<[f32; 3]>,
+        out_tangents: &mut Vec<[f32; 4]>,
+    ) {
+        let n = self.bind_positions.len();
+        out_positions.clear();
+        out_normals.clear();
+        out_tangents.clear();
+        out_positions.reserve(n);
+        out_normals.reserve(n);
+        out_tangents.reserve(n);
+        if joint_mats.is_empty() {
+            out_positions.extend_from_slice(&self.bind_positions);
+            out_normals.extend_from_slice(&self.bind_normals);
+            out_tangents.extend_from_slice(&self.bind_tangents);
+            return;
+        }
+        let max_j = joint_mats.len() - 1;
+        for i in 0..n {
+            let j = self.joints[i];
+            let w = self.weights[i];
+            let m0 = joint_mats[(j[0] as usize).min(max_j)];
+            let m1 = joint_mats[(j[1] as usize).min(max_j)];
+            let m2 = joint_mats[(j[2] as usize).min(max_j)];
+            let m3 = joint_mats[(j[3] as usize).min(max_j)];
+            let m = m0 * w[0] + m1 * w[1] + m2 * w[2] + m3 * w[3];
+
+            let p = glam::Vec3::from(self.bind_positions[i]);
+            let p_out = m.transform_point3(p);
+
+            let n_in = glam::Vec3::from(self.bind_normals[i]);
+            let n_out = m.transform_vector3(n_in).normalize_or_zero();
+            let n_final = if n_out.length_squared() > 1e-10 {
+                n_out
+            } else {
+                glam::Vec3::new(0.0, 0.0, -1.0)
+            };
+
+            let t_raw = self.bind_tangents[i];
+            let t_in = glam::Vec3::new(t_raw[0], t_raw[1], t_raw[2]);
+            let t_out = m.transform_vector3(t_in).normalize_or_zero();
+            let t_final = if t_out.length_squared() > 1e-10 {
+                [t_out.x, t_out.y, t_out.z, t_raw[3]]
+            } else {
+                [1.0, 0.0, 0.0, t_raw[3]]
+            };
+
+            out_positions.push(p_out.to_array());
+            out_normals.push(n_final.to_array());
+            out_tangents.push(t_final);
+        }
+    }
+}
+
 /// A loaded mesh: flat triangle list with positions, normals, UVs, and tangents (COLMAP coordinates).
+/// For skinned glTF primitives, `skinned` holds the compact indexed bind-pose arrays.
 pub struct LoadedMesh {
     pub vertices: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub tangents: Vec<[f32; 4]>,
+    pub skinned: Option<SkinnedMeshData>,
 }
 
 /// A loaded texture image (always RGBA8).
@@ -55,6 +129,18 @@ pub struct GltfScene {
 /// Convert a Y-up coordinate to COLMAP (-Z up): `[x, y, z] → [x, z, -y]`.
 fn yup_to_colmap(v: [f32; 3]) -> [f32; 3] {
     [v[0], v[2], -v[1]]
+}
+
+/// Convert a 4×4 matrix from Y-up to COLMAP (-Z up) via similarity transform `C * M * C^T`,
+/// where `C` maps `[x, y, z] → [x, z, -y]`.
+fn yup_mat4_to_colmap(m: glam::Mat4) -> glam::Mat4 {
+    let c = glam::Mat4::from_cols(
+        glam::Vec4::new(1.0, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, -1.0, 0.0),
+        glam::Vec4::new(0.0, 1.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, 0.0, 1.0),
+    );
+    c * m * c.transpose()
 }
 
 /// Compute a flat (face) normal for a triangle.
@@ -326,6 +412,23 @@ fn decode_gltf(
                 .map(|iter| iter.into_f32().collect());
             let tangents_raw: Option<Vec<[f32; 4]>> =
                 reader.read_tangents().map(|iter| iter.collect());
+            let joints_raw: Option<Vec<[u16; 4]>> = reader
+                .read_joints(0)
+                .map(|iter| iter.into_u16().collect());
+            let weights_raw: Option<Vec<[f32; 4]>> = reader
+                .read_weights(0)
+                .map(|iter| {
+                    iter.into_f32()
+                        .map(|w| {
+                            let s = w[0] + w[1] + w[2] + w[3];
+                            if s > 1e-6 {
+                                [w[0] / s, w[1] / s, w[2] / s, w[3] / s]
+                            } else {
+                                [1.0, 0.0, 0.0, 0.0]
+                            }
+                        })
+                        .collect()
+                });
             let indices: Option<Vec<u32>> =
                 reader.read_indices().map(|iter| iter.into_u32().collect());
 
@@ -335,6 +438,105 @@ fn decode_gltf(
                     mesh_material_map.insert((mesh.index(), prim_idx), our_mat_idx);
                 }
             }
+
+            // Build compact indexed bind-pose data if this primitive carries skin weights
+            let skinned = match (joints_raw, weights_raw) {
+                (Some(joints), Some(weights))
+                    if joints.len() == positions.len() && weights.len() == positions.len() =>
+                {
+                    let n_unique = positions.len();
+                    let idx_list: Vec<u32> = indices
+                        .clone()
+                        .unwrap_or_else(|| (0..n_unique as u32).collect());
+                    let bind_positions: Vec<[f32; 3]> =
+                        positions.iter().map(|p| yup_to_colmap(*p)).collect();
+                    let bind_normals: Vec<[f32; 3]> = if let Some(ref nr) = normals_raw {
+                        nr.iter().map(|n| yup_to_colmap(*n)).collect()
+                    } else {
+                        let mut acc = vec![Vec3::ZERO; n_unique];
+                        for tri in idx_list.chunks_exact(3) {
+                            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                            let n = Vec3::from(flat_normal(
+                                bind_positions[i0],
+                                bind_positions[i1],
+                                bind_positions[i2],
+                            ));
+                            acc[i0] += n;
+                            acc[i1] += n;
+                            acc[i2] += n;
+                        }
+                        acc.into_iter()
+                            .map(|v| {
+                                let u = v.normalize_or_zero();
+                                if u.length_squared() > 1e-10 {
+                                    u.to_array()
+                                } else {
+                                    [0.0, 0.0, -1.0]
+                                }
+                            })
+                            .collect()
+                    };
+                    let uvs_u: Vec<[f32; 2]> = match uvs_raw {
+                        Some(ref u) if u.len() == n_unique => u.clone(),
+                        _ => vec![[0.0, 0.0]; n_unique],
+                    };
+                    let bind_tangents: Vec<[f32; 4]> = match tangents_raw {
+                        Some(ref t) if t.len() == n_unique => t
+                            .iter()
+                            .map(|tt| {
+                                let tc = yup_to_colmap([tt[0], tt[1], tt[2]]);
+                                [tc[0], tc[1], tc[2], tt[3]]
+                            })
+                            .collect(),
+                        _ => {
+                            let mut acc_t = vec![Vec3::ZERO; n_unique];
+                            let mut acc_w = vec![1.0f32; n_unique];
+                            for tri in idx_list.chunks_exact(3) {
+                                let (i0, i1, i2) =
+                                    (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                                let tt = compute_tangent(
+                                    bind_positions[i0],
+                                    bind_positions[i1],
+                                    bind_positions[i2],
+                                    uvs_u[i0],
+                                    uvs_u[i1],
+                                    uvs_u[i2],
+                                    bind_normals[i0],
+                                );
+                                let tv = Vec3::new(tt[0], tt[1], tt[2]);
+                                acc_t[i0] += tv;
+                                acc_t[i1] += tv;
+                                acc_t[i2] += tv;
+                                acc_w[i0] = tt[3];
+                                acc_w[i1] = tt[3];
+                                acc_w[i2] = tt[3];
+                            }
+                            acc_t
+                                .into_iter()
+                                .zip(acc_w)
+                                .map(|(v, w)| {
+                                    let u = v.normalize_or_zero();
+                                    if u.length_squared() > 1e-10 {
+                                        [u.x, u.y, u.z, w]
+                                    } else {
+                                        [1.0, 0.0, 0.0, w]
+                                    }
+                                })
+                                .collect()
+                        }
+                    };
+                    Some(SkinnedMeshData {
+                        bind_positions,
+                        bind_normals,
+                        bind_tangents,
+                        uvs: uvs_u,
+                        joints,
+                        weights,
+                        indices: idx_list,
+                    })
+                }
+                _ => None,
+            };
 
             // Expand to flat triangle list
             let vert_count;
@@ -441,6 +643,7 @@ fn decode_gltf(
                 normals,
                 uvs: flat_uv,
                 tangents,
+                skinned,
             });
         }
     }
@@ -495,6 +698,7 @@ fn decode_gltf(
         };
 
         let gltf_mesh = gltf_node.mesh();
+        let gltf_skin_index = gltf_node.skin().map(|s| s.index());
         let prim_count = gltf_mesh.as_ref().map_or(0, |m| m.primitives().count());
 
         let name = gltf_node
@@ -532,6 +736,9 @@ fn decode_gltf(
                 if let Some(prim) = mesh.primitives().next() {
                     if let Some(&mesh_id) = mesh_map.get(&(mesh.index(), 0)) {
                         node.mesh_kind = Some(PrimitiveKind::CustomMesh(mesh_id));
+                        if meshes[mesh_id].skinned.is_some() {
+                            node.skin_index = gltf_skin_index;
+                        }
                     }
                     apply_material(&mut node, &prim.material(), &material_map);
                 }
@@ -553,6 +760,9 @@ fn decode_gltf(
                 child.parent = Some(our_idx);
                 if let Some(&mesh_id) = mesh_map.get(&(mesh.index(), pi)) {
                     child.mesh_kind = Some(PrimitiveKind::CustomMesh(mesh_id));
+                    if meshes[mesh_id].skinned.is_some() {
+                        child.skin_index = gltf_skin_index;
+                    }
                 }
                 apply_material(&mut child, &prim.material(), &material_map);
                 nodes[our_idx].children.push(child_idx);
@@ -566,6 +776,26 @@ fn decode_gltf(
                 parent_idx: our_idx,
             });
         }
+    }
+
+    // --- Load skins ---
+    let mut skins: Vec<SkinData> = Vec::new();
+    for skin in document.skins() {
+        let joints: Vec<usize> = skin
+            .joints()
+            .map(|j| *node_index_map.get(&j.index()).unwrap_or(&0))
+            .collect();
+        let reader = skin.reader(|buf| Some(&buffers[buf.index()]));
+        let ibms: Vec<glam::Mat4> = match reader.read_inverse_bind_matrices() {
+            Some(iter) => iter
+                .map(|cols| yup_mat4_to_colmap(glam::Mat4::from_cols_array_2d(&cols)))
+                .collect(),
+            None => vec![glam::Mat4::IDENTITY; joints.len()],
+        };
+        skins.push(SkinData {
+            joints,
+            inverse_bind_matrices: ibms,
+        });
     }
 
     // --- Load animations ---
@@ -648,6 +878,9 @@ fn decode_gltf(
     let mut scene = AnimatedScene::new(file_name);
     scene.nodes = nodes;
     scene.clips = clips;
+    scene.skins = skins;
+    scene.capture_rest_pose();
+    scene.compute_world_transforms();
     scene.playback = PlaybackState {
         clip_index: if scene.clips.is_empty() {
             None

@@ -110,6 +110,21 @@ export class WebViewer {
         return ret;
     }
     /**
+     * @returns {string}
+     */
+    bake_quality() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.webviewer_bake_quality(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * @returns {boolean}
      */
     bake_ready() {
@@ -157,6 +172,27 @@ export class WebViewer {
     begin_vertex_grab(x, y, radius) {
         const ret = wasm.webviewer_begin_vertex_grab(this.__wbg_ptr, x, y, radius);
         return ret;
+    }
+    /**
+     * Command the AI walker to jog/walk over toward the player's current position.
+     */
+    call_walker() {
+        wasm.webviewer_call_walker(this.__wbg_ptr);
+    }
+    /**
+     * @returns {string}
+     */
+    camera_perspective() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.webviewer_camera_perspective(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
     }
     clear_torches() {
         wasm.webviewer_clear_torches(this.__wbg_ptr);
@@ -226,6 +262,28 @@ export class WebViewer {
         wasm.webviewer_end_vertex_grab(this.__wbg_ptr, commit);
     }
     /**
+     * Enter grounded First-Person + AI Walker Play Mode.
+     * Switches lighting to `Fast` (5ms interactive) for responsive live flashlight & flares.
+     * @returns {boolean}
+     */
+    enter_play_mode() {
+        const ret = wasm.webviewer_enter_play_mode(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Exit Play Mode back to orbit camera.
+     */
+    exit_play_mode() {
+        wasm.webviewer_exit_play_mode(this.__wbg_ptr);
+    }
+    /**
+     * @returns {boolean}
+     */
+    flashlight_enabled() {
+        const ret = wasm.webviewer_flashlight_enabled(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * Returns the current render mode label (matching the setter strings).
      * @returns {string}
      */
@@ -277,6 +335,13 @@ export class WebViewer {
      */
     has_scene() {
         const ret = wasm.webviewer_has_scene(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {boolean}
+     */
+    has_walker_model() {
+        const ret = wasm.webviewer_has_walker_model(this.__wbg_ptr);
         return ret !== 0;
     }
     /**
@@ -356,6 +421,13 @@ export class WebViewer {
      */
     is_interacting() {
         const ret = wasm.webviewer_is_interacting(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {boolean}
+     */
+    is_play_mode() {
+        const ret = wasm.webviewer_is_play_mode(this.__wbg_ptr);
         return ret !== 0;
     }
     /**
@@ -450,6 +522,17 @@ export class WebViewer {
         }
     }
     /**
+     * @param {Uint8Array} data
+     */
+    load_walker_model(data) {
+        const ptr0 = passArray8ToWasm0(data, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.webviewer_load_walker_model(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @returns {number}
      */
     lod_active_tets() {
@@ -462,6 +545,13 @@ export class WebViewer {
     lod_base_tets() {
         const ret = wasm.webviewer_lod_base_tets(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    /**
+     * @param {number} dx
+     * @param {number} dy
+     */
+    look_first_person(dx, dy) {
+        wasm.webviewer_look_first_person(this.__wbg_ptr, dx, dy);
     }
     /**
      * GPU `maxStorageBufferBindingSize` in bytes (used to cap mobile streaming tiers).
@@ -648,6 +738,12 @@ export class WebViewer {
         wasm.webviewer_resize(this.__wbg_ptr, width, height);
     }
     /**
+     * Respawn the AI walker on solid ground right in front of the current camera.
+     */
+    respawn_walker_ahead() {
+        wasm.webviewer_respawn_walker_ahead(this.__wbg_ptr);
+    }
+    /**
      * @param {number} time
      */
     seek_animation(time) {
@@ -683,6 +779,14 @@ export class WebViewer {
      */
     set_animation_speed(speed) {
         wasm.webviewer_set_animation_speed(this.__wbg_ptr, speed);
+    }
+    /**
+     * @param {string} name
+     */
+    set_bake_quality(name) {
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.webviewer_set_bake_quality(this.__wbg_ptr, ptr0, len0);
     }
     /**
      * Set an orbit camera pose, useful for bookmarks and reproducible captures.
@@ -782,6 +886,15 @@ export class WebViewer {
         wasm.webviewer_set_light_direction(this.__wbg_ptr, index, x, y, z);
     }
     /**
+     * @param {number} forward
+     * @param {number} right
+     * @param {boolean} sprint
+     * @param {boolean} jump
+     */
+    set_move_input(forward, right, sprint, jump) {
+        wasm.webviewer_set_move_input(this.__wbg_ptr, forward, right, sprint, jump);
+    }
+    /**
      * @param {number} value
      */
     set_quality_knob(value) {
@@ -878,6 +991,18 @@ export class WebViewer {
         wasm.webviewer_set_torch_intensity(this.__wbg_ptr, intensity);
     }
     /**
+     * @param {boolean} enabled
+     */
+    set_walker_enabled(enabled) {
+        wasm.webviewer_set_walker_enabled(this.__wbg_ptr, enabled);
+    }
+    /**
+     * @param {number} scale
+     */
+    set_walker_scale(scale) {
+        wasm.webviewer_set_walker_scale(this.__wbg_ptr, scale);
+    }
+    /**
      * @returns {boolean}
      */
     shell_enabled() {
@@ -910,6 +1035,37 @@ export class WebViewer {
         }
     }
     /**
+     * Toggle live between Third-Person (pilot character with spring-arm camera) and
+     * First-Person (eye-level walk + autonomous AI walker). Returns `"third_person"` or `"first_person"`.
+     * @returns {string}
+     */
+    toggle_camera_perspective() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.webviewer_toggle_camera_perspective(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * @returns {boolean}
+     */
+    toggle_flashlight() {
+        const ret = wasm.webviewer_toggle_flashlight(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {boolean}
+     */
+    toggle_walker_lantern() {
+        const ret = wasm.webviewer_toggle_walker_lantern(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * @returns {number}
      */
     torch_intensity() {
@@ -934,10 +1090,52 @@ export class WebViewer {
         return v1;
     }
     /**
+     * @returns {boolean}
+     */
+    walker_enabled() {
+        const ret = wasm.webviewer_walker_enabled(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {boolean}
+     */
+    walker_lantern_enabled() {
+        const ret = wasm.webviewer_walker_lantern_enabled(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @returns {number}
+     */
+    walker_scale() {
+        const ret = wasm.webviewer_walker_scale(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @returns {string}
+     */
+    walker_state() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.webviewer_walker_state(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * @param {number} delta
      */
     zoom(delta) {
         wasm.webviewer_zoom(this.__wbg_ptr, delta);
+    }
+    /**
+     * @param {number} delta
+     */
+    zoom_third_person(delta) {
+        wasm.webviewer_zoom_third_person(this.__wbg_ptr, delta);
     }
 }
 if (Symbol.dispose) WebViewer.prototype[Symbol.dispose] = WebViewer.prototype.free;
@@ -1455,6 +1653,9 @@ function __wbg_get_imports() {
         },
         __wbg_drawIndexedIndirect_2570efac7f2240c8: function(arg0, arg1, arg2) {
             arg0.drawIndexedIndirect(arg1, arg2);
+        },
+        __wbg_drawIndexed_a9f3f3b50747fecf: function(arg0, arg1, arg2, arg3, arg4, arg5) {
+            arg0.drawIndexed(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4, arg5 >>> 0);
         },
         __wbg_drawIndirect_5c629f24d9366887: function(arg0, arg1, arg2) {
             arg0.drawIndirect(arg1, arg2);
@@ -2912,13 +3113,13 @@ function __wbg_get_imports() {
             arg0.writeTexture(arg1, arg2, arg3, arg4);
         }, arguments); },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 1012, function: Function { arguments: [Externref], shim_idx: 1013, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h594afd44a9608c07, wasm_bindgen__convert__closures_____invoke__had114a560f25c389);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 1336, function: Function { arguments: [Externref], shim_idx: 1337, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h4d0c43cef41e8c3a, wasm_bindgen__convert__closures_____invoke__h51aad24ce99c3eec);
             return ret;
         },
         __wbindgen_cast_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { dtor_idx: 1360, function: Function { arguments: [Externref], shim_idx: 1361, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h4d0c43cef41e8c3a, wasm_bindgen__convert__closures_____invoke__h51aad24ce99c3eec);
+            // Cast intrinsic for `Closure(Closure { dtor_idx: 979, function: Function { arguments: [Externref], shim_idx: 980, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm.wasm_bindgen__closure__destroy__h594afd44a9608c07, wasm_bindgen__convert__closures_____invoke__had114a560f25c389);
             return ret;
         },
         __wbindgen_cast_0000000000000003: function(arg0) {

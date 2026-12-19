@@ -5,7 +5,15 @@ pub mod gltf_loader;
 use glam::{Quat, Vec3};
 use rmesh_interact::{Primitive, PrimitiveKind, Transform};
 
-pub use gltf_loader::{GltfScene, LoadedMaterial, LoadedMesh, LoadedTexture};
+pub use gltf_loader::{GltfScene, LoadedMaterial, LoadedMesh, LoadedTexture, SkinnedMeshData};
+
+/// Skeletal skin binding: joint node indices (into `AnimatedScene::nodes`) and
+/// their inverse bind matrices in COLMAP coordinates (`-Z` up).
+#[derive(Debug, Clone)]
+pub struct SkinData {
+    pub joints: Vec<usize>,
+    pub inverse_bind_matrices: Vec<glam::Mat4>,
+}
 
 // ---------------------------------------------------------------------------
 // Animation clock
@@ -227,8 +235,13 @@ pub struct SceneNode {
     pub edit_transform: glam::Mat4,
     /// Computed each frame from hierarchy. Do not set manually.
     pub world_transform: Transform,
+    /// Exact 4x4 world matrix computed from hierarchy (preserves non-uniform
+    /// joint scales cleanly for skeletal skinning).
+    pub world_matrix: glam::Mat4,
     /// Which primitive mesh to draw (None = group/bone node, no geometry).
     pub mesh_kind: Option<PrimitiveKind>,
+    /// Optional index into `AnimatedScene::skins` for skinned meshes.
+    pub skin_index: Option<usize>,
     /// RGBA base color factor. Defaults to white.
     pub color: [f32; 4],
     pub visible: bool,
@@ -253,7 +266,9 @@ impl SceneNode {
             local_transform: Transform::default(),
             edit_transform: glam::Mat4::IDENTITY,
             world_transform: Transform::default(),
+            world_matrix: glam::Mat4::IDENTITY,
             mesh_kind: None,
+            skin_index: None,
             color: [1.0, 1.0, 1.0, 1.0],
             visible: true,
             roughness: 1.0,
@@ -297,12 +312,24 @@ impl Default for PlaybackState {
 // Animated scene
 // ---------------------------------------------------------------------------
 
-/// A complete animated scene: hierarchy of nodes + animation clips + playback.
+#[derive(Debug, Clone)]
+pub struct ClipBlend {
+    pub from_clip: usize,
+    pub from_time: f32,
+    pub elapsed: f32,
+    pub duration: f32,
+}
+
+/// A complete animated scene: hierarchy of nodes + animation clips + skins + playback.
 pub struct AnimatedScene {
     pub name: String,
     pub nodes: Vec<SceneNode>,
     pub clips: Vec<AnimationClip>,
+    pub skins: Vec<SkinData>,
     pub playback: PlaybackState,
+    pub blend: Option<ClipBlend>,
+    rest_locals: Vec<Transform>,
+    blend_scratch: Vec<Transform>,
 }
 
 impl AnimatedScene {
@@ -311,21 +338,73 @@ impl AnimatedScene {
             name: name.into(),
             nodes: Vec::new(),
             clips: Vec::new(),
+            skins: Vec::new(),
             playback: PlaybackState::default(),
+            blend: None,
+            rest_locals: Vec::new(),
+            blend_scratch: Vec::new(),
         }
     }
 
-    /// Advance playback time by `dt` seconds, evaluate animation channels,
-    /// and recompute world transforms. Call once per frame.
+    /// Snapshot current `local_transform`s as the rest pose so clips that only
+    /// animate a subset of nodes never leave stale poses behind.
+    pub fn capture_rest_pose(&mut self) {
+        self.rest_locals = self.nodes.iter().map(|n| n.local_transform).collect();
+    }
+
+    /// Find an animation clip by case-insensitive exact or substring match.
+    pub fn find_clip(&self, name: &str) -> Option<usize> {
+        let needle = name.to_ascii_lowercase();
+        self.clips
+            .iter()
+            .position(|c| c.name.to_ascii_lowercase() == needle)
+            .or_else(|| {
+                self.clips
+                    .iter()
+                    .position(|c| c.name.to_ascii_lowercase().contains(&needle))
+            })
+    }
+
+    /// Smoothly cross-fade from the current clip to `target_clip` over `duration` seconds.
+    pub fn transition_to_clip(&mut self, target_clip: usize, duration: f32) {
+        if target_clip >= self.clips.len() {
+            return;
+        }
+        if self.playback.clip_index == Some(target_clip) {
+            self.playback.playing = true;
+            return;
+        }
+        if duration > 1e-4 {
+            if let Some(prev) = self.playback.clip_index {
+                self.blend = Some(ClipBlend {
+                    from_clip: prev,
+                    from_time: self.playback.time,
+                    elapsed: 0.0,
+                    duration,
+                });
+            }
+        } else {
+            self.blend = None;
+        }
+        self.playback.clip_index = Some(target_clip);
+        self.playback.time = 0.0;
+        self.playback.playing = true;
+    }
+
+    /// Advance playback time by `dt` seconds, evaluate animation channels
+    /// (with optional cross-fade blending), and recompute world transforms.
     pub fn update(&mut self, dt: f32) {
-        // Advance time
+        if self.rest_locals.len() != self.nodes.len() {
+            self.capture_rest_pose();
+        }
+
+        // Advance active clip time
         if self.playback.playing {
             if let Some(clip_idx) = self.playback.clip_index {
                 if clip_idx < self.clips.len() {
                     let duration = self.clips[clip_idx].duration;
                     self.playback.time += dt * self.playback.speed;
                     if self.playback.looping && duration > 0.0 {
-                        // Wrap around
                         self.playback.time = self.playback.time.rem_euclid(duration);
                     } else {
                         self.playback.time = self.playback.time.clamp(0.0, duration);
@@ -337,15 +416,72 @@ impl AnimatedScene {
             }
         }
 
-        // Evaluate active clip
+        // Advance blend timer
+        if let Some(ref mut b) = self.blend {
+            if self.playback.playing {
+                let prev_dur = self.clips.get(b.from_clip).map_or(0.0, |c| c.duration);
+                b.from_time += dt * self.playback.speed;
+                if prev_dur > 0.0 {
+                    b.from_time = b.from_time.rem_euclid(prev_dur);
+                }
+                b.elapsed += dt;
+            }
+            if b.elapsed >= b.duration {
+                self.blend = None;
+            }
+        }
+
+        // Evaluate active clip (blending with previous clip if transitioning)
         if let Some(clip_idx) = self.playback.clip_index {
             if clip_idx < self.clips.len() {
-                let t = self.playback.time;
-                // Clone channels to avoid borrow conflict (clips is immutable during eval)
-                let channels = self.clips[clip_idx].channels.to_vec();
-                for channel in &channels {
-                    if channel.target_node < self.nodes.len() {
-                        channel.evaluate(t, &mut self.nodes);
+                if let Some(blend) = self.blend.clone() {
+                    let alpha = (blend.elapsed / blend.duration).clamp(0.0, 1.0);
+                    // 1. Evaluate previous clip from rest pose (preserve root node[0] placement)
+                    for (n, rest) in self.nodes.iter_mut().zip(&self.rest_locals).skip(1) {
+                        n.local_transform = *rest;
+                    }
+                    if blend.from_clip < self.clips.len() {
+                        for channel in &self.clips[blend.from_clip].channels {
+                            if channel.target_node < self.nodes.len() {
+                                channel.evaluate(blend.from_time, &mut self.nodes);
+                            }
+                        }
+                    }
+                    self.blend_scratch.clear();
+                    self.blend_scratch
+                        .extend(self.nodes.iter().map(|n| n.local_transform));
+
+                    // 2. Evaluate active clip from rest pose (preserve root node[0] placement)
+                    for (n, rest) in self.nodes.iter_mut().zip(&self.rest_locals).skip(1) {
+                        n.local_transform = *rest;
+                    }
+                    let t = self.playback.time;
+                    for channel in &self.clips[clip_idx].channels {
+                        if channel.target_node < self.nodes.len() {
+                            channel.evaluate(t, &mut self.nodes);
+                        }
+                    }
+
+                    // 3. Blend local TRS (shortest-arc slerp on rotation; preserve root node[0])
+                    for (node, prev) in self.nodes.iter_mut().zip(&self.blend_scratch).skip(1) {
+                        let cur = node.local_transform;
+                        let mut q_from = prev.rotation.normalize();
+                        let q_to = cur.rotation.normalize();
+                        if q_from.dot(q_to) < 0.0 {
+                            q_from = -q_from;
+                        }
+                        node.local_transform = Transform {
+                            position: prev.position.lerp(cur.position, alpha),
+                            rotation: q_from.slerp(q_to, alpha),
+                            scale: prev.scale.lerp(cur.scale, alpha),
+                        };
+                    }
+                } else {
+                    let t = self.playback.time;
+                    for channel in &self.clips[clip_idx].channels {
+                        if channel.target_node < self.nodes.len() {
+                            channel.evaluate(t, &mut self.nodes);
+                        }
                     }
                 }
             }
@@ -353,6 +489,28 @@ impl AnimatedScene {
 
         // Recompute world transforms (parent-first ordering assumed)
         self.compute_world_transforms();
+    }
+
+    /// Compute per-joint skinning matrices (`world[joint] * inverse_bind_matrix`)
+    /// for `skin_idx`.
+    pub fn compute_skin_matrices(&self, skin_idx: usize, out: &mut Vec<glam::Mat4>) {
+        out.clear();
+        let Some(skin) = self.skins.get(skin_idx) else {
+            return;
+        };
+        out.reserve(skin.joints.len());
+        for (&joint_node, &ibm) in skin.joints.iter().zip(&skin.inverse_bind_matrices) {
+            let wm = self
+                .nodes
+                .get(joint_node)
+                .map_or(glam::Mat4::IDENTITY, |n| n.world_matrix);
+            out.push(wm * ibm);
+        }
+    }
+
+    /// True if any node in the scene references a skeletal skin.
+    pub fn has_skins(&self) -> bool {
+        !self.skins.is_empty()
     }
 
     /// Parent world matrix for the node at `idx` (identity if root).
@@ -444,6 +602,15 @@ impl AnimatedScene {
             }
         }
 
+        // Re-index skin joints; drop skins if any joint was removed.
+        for skin in &mut self.skins {
+            for j in &mut skin.joints {
+                *j = remap[*j].unwrap_or(0);
+            }
+        }
+        self.rest_locals.clear();
+        self.blend = None;
+
         self.compute_world_transforms();
     }
 
@@ -454,9 +621,10 @@ impl AnimatedScene {
             let local_mat =
                 self.nodes[i].edit_transform * self.nodes[i].local_transform.model_matrix();
             let world_mat = match self.nodes[i].parent {
-                Some(p) if p < i => self.nodes[p].world_transform.model_matrix() * local_mat,
+                Some(p) if p < i => self.nodes[p].world_matrix * local_mat,
                 _ => local_mat,
             };
+            self.nodes[i].world_matrix = world_mat;
             let (scale, rotation, translation) = world_mat.to_scale_rotation_translation();
             self.nodes[i].world_transform = Transform {
                 position: translation,
@@ -484,7 +652,14 @@ impl AnimatedScene {
             }
             if let Some(kind) = node.mesh_kind {
                 let mut prim = Primitive::new(kind, &node.name);
-                prim.transform = node.world_transform;
+                // Per glTF 2.0 spec, skinned meshes are already transformed into
+                // world space by their joint matrices; the mesh node's own transform
+                // is ignored.
+                prim.transform = if node.skin_index.is_some() {
+                    Transform::default()
+                } else {
+                    node.world_transform
+                };
                 prim.color = Some(node.color);
                 prim.roughness = node.roughness;
                 prim.metallic = node.metallic;

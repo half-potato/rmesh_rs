@@ -9,7 +9,14 @@ use glam::{Mat4, Vec3, Vec4};
 // Orbit camera (shared between rmesh-viewer and rmesh-viewer-web)
 // ---------------------------------------------------------------------------
 
-/// Orbit camera matching the webrm Camera class.
+/// Camera control mode: traditional viewer orbit or grounded first-person walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraMode {
+    Orbit,
+    FirstPerson,
+}
+
+/// Orbit / First-person camera shared between `rmesh-viewer` and `rmesh-viewer-web`.
 ///
 /// Input-agnostic: callers feed pixel deltas from whatever input system they use
 /// (winit, web-sys mouse events, gamepad, etc.).
@@ -22,6 +29,7 @@ pub struct Camera {
     pub fov_y: f32,
     pub near_z: f32,
     pub far_z: f32,
+    pub mode: CameraMode,
 }
 
 impl Camera {
@@ -39,26 +47,91 @@ impl Camera {
             fov_y: 50.0_f32.to_radians(),
             near_z: 0.1,
             far_z: 1000.0,
+            mode: CameraMode::Orbit,
         }
     }
 
-    pub fn view_matrix(&mut self) -> Mat4 {
-        let d = self.orbit_distance;
-        let yaw = self.orbit_yaw;
-        let pitch = self.orbit_pitch;
+    pub fn is_first_person(&self) -> bool {
+        self.mode == CameraMode::FirstPerson
+    }
 
-        let eye = self.orbit_target
-            + Vec3::new(
-                d * pitch.cos() * yaw.cos(),
-                d * pitch.cos() * yaw.sin(),
-                d * pitch.sin(),
-            );
-
+    /// Place the camera in first-person mode at `eye` looking along `(yaw, pitch)`.
+    /// In COLMAP `-Z` up: `yaw=0` looks along `+X`, positive `pitch` looks up (`-Z`).
+    pub fn set_first_person(&mut self, eye: Vec3, yaw: f32, pitch: f32) {
+        let limit = std::f32::consts::FRAC_PI_2 - 0.02;
+        self.mode = CameraMode::FirstPerson;
         self.position = eye;
+        self.orbit_yaw = yaw;
+        self.orbit_pitch = pitch.clamp(-limit, limit);
+        let fwd = self.first_person_forward();
+        self.orbit_target = eye + fwd * self.orbit_distance.max(1.5);
+    }
 
-        // Z-up look-at
+    /// Return to orbit mode while preserving the current eye position and look target.
+    pub fn exit_first_person(&mut self) {
+        if self.mode != CameraMode::FirstPerson {
+            return;
+        }
+        let fwd = self.first_person_forward();
+        let dist = self.orbit_distance.clamp(1.0, 6.0);
+        let target = self.position + fwd * dist;
+        let offset = self.position - target;
+        let d = offset.length().max(0.1);
+        self.orbit_target = target;
+        self.orbit_distance = d;
+        self.orbit_pitch = (offset.z / d).clamp(-0.999, 0.999).asin();
+        self.orbit_yaw = offset.y.atan2(offset.x);
+        self.mode = CameraMode::Orbit;
+    }
+
+    /// First-person unit look vector in COLMAP (`-Z` up) coordinates.
+    pub fn first_person_forward(&self) -> Vec3 {
+        let cp = self.orbit_pitch.cos();
+        Vec3::new(
+            cp * self.orbit_yaw.cos(),
+            cp * self.orbit_yaw.sin(),
+            -self.orbit_pitch.sin(),
+        )
+        .normalize()
+    }
+
+    /// Apply mouse-look pixel deltas in first-person mode.
+    pub fn look_first_person(&mut self, dx: f32, dy: f32) {
+        let sensitivity = 0.0025;
+        // COLMAP -Z up: turning mouse right rotates clockwise around -Z, i.e. +yaw around +Z
+        self.orbit_yaw += dx * sensitivity;
+        self.orbit_pitch -= dy * sensitivity;
+        let limit = std::f32::consts::FRAC_PI_2 - 0.02;
+        self.orbit_pitch = self.orbit_pitch.clamp(-limit, limit);
+        let fwd = self.first_person_forward();
+        self.orbit_target = self.position + fwd * self.orbit_distance.max(1.5);
+    }
+
+    pub fn view_matrix(&mut self) -> Mat4 {
+        // Z-up look-at (-Z is up in COLMAP coordinates)
         let up = Vec3::new(0.0, 0.0, -1.0);
-        Mat4::look_at_rh(eye, self.orbit_target, up)
+        match self.mode {
+            CameraMode::Orbit => {
+                let d = self.orbit_distance;
+                let yaw = self.orbit_yaw;
+                let pitch = self.orbit_pitch;
+
+                let eye = self.orbit_target
+                    + Vec3::new(
+                        d * pitch.cos() * yaw.cos(),
+                        d * pitch.cos() * yaw.sin(),
+                        d * pitch.sin(),
+                    );
+
+                self.position = eye;
+                Mat4::look_at_rh(eye, self.orbit_target, up)
+            }
+            CameraMode::FirstPerson => {
+                let fwd = self.first_person_forward();
+                self.orbit_target = self.position + fwd * self.orbit_distance.max(1.5);
+                Mat4::look_at_rh(self.position, self.position + fwd, up)
+            }
+        }
     }
 
     pub fn projection_matrix(&self, aspect: f32) -> Mat4 {

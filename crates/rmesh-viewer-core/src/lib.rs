@@ -12,6 +12,7 @@ pub mod lod;
 
 
 pub mod energy;
+pub mod game;
 pub mod hdri;
 
 mod energy_forward;

@@ -4,6 +4,7 @@ use rmesh_compositor::record_primitive_pass;
 use rmesh_interact::{InteractContext, Primitive, PrimitiveKind};
 use rmesh_render::{record_blit, record_skybox_blit, SkyboxBlitUniform, Uniforms};
 use rmesh_viewer_core::hdri::{HdriPreset, HdriSettings};
+use rmesh_viewer_core::light_bake::BakeQuality;
 
 use crate::gpu_state::*;
 use crate::App;
@@ -474,6 +475,8 @@ impl App {
             )
         });
         let mut load_glb = false;
+        let bake_quality_cur = gpu.light_bake.quality();
+        let mut bake_quality_pick: Option<BakeQuality> = None;
         let hdri_initial: Option<HdriSettings> = gpu.light_bake.hdri_settings();
         let mut hdri_edit: Option<HdriSettings> = hdri_initial;
         let mut hdri_preset_pick: Option<HdriPreset> = None;
@@ -753,6 +756,24 @@ impl App {
                 ui.add(egui::Slider::new(&mut flare_intensity, 0.1..=1.0).text("Torch Intensity"));
                 ui.separator();
                 ui.heading("Lighting");
+                ui.horizontal(|ui| {
+                    ui.label("Bake");
+                    egui::ComboBox::from_id_salt("bake_quality")
+                        .selected_text(bake_quality_cur.label())
+                        .show_ui(ui, |ui| {
+                            for q in BakeQuality::ALL {
+                                let tip = match q {
+                                    BakeQuality::Exact => "Lossless real-time volumetric shadows (3-vert carry walk, tau=8, deferred probe refresh)",
+                                    BakeQuality::Fast => "Ultra-fast interactive shadows (16 near tet steps + 128³ far-field density volume, tau=6)",
+                                };
+                                if ui.selectable_label(bake_quality_cur == q, q.label()).on_hover_text(tip).clicked()
+                                    && bake_quality_cur != q
+                                {
+                                    bake_quality_pick = Some(q);
+                                }
+                            }
+                        });
+                });
                 if gpu.light_bake.ready() {
                     let hdri_on = hdri_edit.is_some_and(|h| h.active_intensity() > 0.0);
                     ui.label(if hdri_on { "Baked · HDRI active" } else { "Baked · ambient off" });
@@ -1116,6 +1137,15 @@ impl App {
             gpu.material_registry.clear();
         }
 
+        if let Some(q) = bake_quality_pick {
+            gpu.light_bake.set_quality(
+                &gpu.device,
+                &gpu.queue,
+                &self.scene_data,
+                &gpu.buffers,
+                q,
+            );
+        }
         if let Some(preset) = hdri_preset_pick {
             gpu.light_bake.set_hdri_preset(&gpu.device, &gpu.queue, preset);
         }

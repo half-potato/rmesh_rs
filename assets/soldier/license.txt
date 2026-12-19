@@ -1,0 +1,8 @@
+Character model: Soldier.glb (Vanguard)
+Source: mrdoob/three.js (examples/models/gltf/Soldier.glb)
+Origin: Adobe Mixamo
+
+License / Terms:
+Originated from Adobe Mixamo (free for personal, research, and commercial
+projects when embedded in an application or demo; not for standalone resale
+or redistribution as a raw 3D asset pack).

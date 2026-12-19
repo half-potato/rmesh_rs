@@ -19,3 +19,9 @@ for entry in data.get('buffers', []) + data.get('images', []):
 shutil.copyfile(source / 'license.txt', output / 'flare-license.txt')
 
 shutil.copyfile(root / 'crates/rmesh-anim/tests/fixtures/slide.gltf', output / 'animation-test.gltf')
+
+soldier = root / 'assets/soldier'
+if (soldier / 'soldier.glb').exists():
+    shutil.copyfile(soldier / 'soldier.glb', output / 'soldier.glb')
+if (soldier / 'license.txt').exists():
+    shutil.copyfile(soldier / 'license.txt', output / 'soldier-license.txt')

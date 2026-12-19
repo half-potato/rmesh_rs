@@ -1104,6 +1104,10 @@ pub struct ComputeIntervalPipelines {
     color_format: wgpu::TextureFormat,
     pub color_only_override: Option<(wgpu::RenderPipeline, Option<wgpu::BindGroup>)>,
     pub overdraw_override: Option<wgpu::RenderPipeline>,
+    uses_char_shadow: bool,
+    pub char_shadow_bgl: wgpu::BindGroupLayout,
+    default_char_shadow_bg: wgpu::BindGroup,
+    char_shadow_bg: Option<wgpu::BindGroup>,
     energy_radiance: Option<wgpu::Buffer>,
     gen_source: String,
     pub gen_pipeline: wgpu::ComputePipeline,
@@ -1446,10 +1450,92 @@ impl ComputeIntervalPipelines {
                 cache: None,
             });
 
+        let char_shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ci_char_shadow_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let dummy_shadow_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ci_char_shadow_dummy_uniform"),
+            size: 112,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let dummy_shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ci_char_shadow_dummy_depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_shadow_view = dummy_shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ci_char_shadow_dummy_sampler"),
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let default_char_shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ci_char_shadow_default_bg"),
+            layout: &char_shadow_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: dummy_shadow_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&dummy_shadow_sampler),
+                },
+            ],
+        });
+
         Self {
             baked,
             color_only_override: None,
             overdraw_override: None,
+            uses_char_shadow: false,
+            char_shadow_bgl,
+            default_char_shadow_bg,
+            char_shadow_bg: None,
             energy_radiance: None,
             color_format: formats.color,
             gen_source: source,
@@ -3638,6 +3724,19 @@ fn record_compute_interval_after_sort_impl(
                 rpass.set_pipeline(pipeline);
                 if let Some(bg) = bg {
                     rpass.set_bind_group(1, bg, &[]);
+                    if ci_pipelines.uses_char_shadow {
+                        let sbg = ci_pipelines
+                            .char_shadow_bg
+                            .as_ref()
+                            .unwrap_or(&ci_pipelines.default_char_shadow_bg);
+                        rpass.set_bind_group(2, sbg, &[]);
+                    }
+                } else if ci_pipelines.uses_char_shadow {
+                    let sbg = ci_pipelines
+                        .char_shadow_bg
+                        .as_ref()
+                        .unwrap_or(&ci_pipelines.default_char_shadow_bg);
+                    rpass.set_bind_group(1, sbg, &[]);
                 }
             } else { rpass.set_pipeline(&ci_pipelines.render_pipeline_color_only); }
         }
@@ -4305,7 +4404,7 @@ impl ComputeIntervalPipelines {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("energy interval"),
-            bind_group_layouts: &[&self.render_bg_layout],
+            bind_group_layouts: &[&self.render_bg_layout, &self.char_shadow_bgl],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4348,9 +4447,14 @@ impl ComputeIntervalPipelines {
             multiview_mask: None,
             cache: None,
         });
+        let overdraw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("energy interval overdraw"),
+            bind_group_layouts: &[&self.render_bg_layout],
+            immediate_size: 0,
+        });
         let overdraw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("energy interval overdraw"),
-            layout: Some(&layout),
+            layout: Some(&overdraw_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_energy"),
@@ -4396,6 +4500,7 @@ impl ComputeIntervalPipelines {
         });
         self.color_only_override = Some((pipeline, None));
         self.overdraw_override = Some(overdraw);
+        self.uses_char_shadow = true;
     }
     /// Install entry-face-textured energy interval shading:
     /// `interval_compute_energy_ft` writes split diffuse/specular corner intervals (3 vec4/vert)
@@ -4438,7 +4543,7 @@ impl ComputeIntervalPipelines {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("energy interval ft"),
-            bind_group_layouts: &[&self.render_bg_layout, extra_layout],
+            bind_group_layouts: &[&self.render_bg_layout, extra_layout, &self.char_shadow_bgl],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -4534,11 +4639,18 @@ impl ComputeIntervalPipelines {
         });
         self.color_only_override = Some((pipeline, Some(extra_bg)));
         self.overdraw_override = Some(overdraw);
+        self.uses_char_shadow = true;
+    }
+    /// Bind a live real-time character shadow map (created via `CharacterShadowMap::create_receiver_bind_group`)
+    /// so opaque characters cast soft PCF shadows onto the Radiance Mesh.
+    pub fn set_character_shadow_bind_group(&mut self, bg: Option<wgpu::BindGroup>) {
+        self.char_shadow_bg = bg;
     }
     pub fn clear_energy_interval(&mut self, device: &wgpu::Device) {
         self.energy_radiance = None;
         self.color_only_override = None;
         self.overdraw_override = None;
+        self.uses_char_shadow = false;
         self.set_point_samples(device, false);
     }
     pub fn set_color_shader(&mut self, device: &wgpu::Device, extra: &wgpu::BindGroupLayout,
@@ -4557,5 +4669,6 @@ impl ComputeIntervalPipelines {
             multiview_mask:None,cache:None,
         });
         self.color_only_override=Some((pipeline,Some(bg)));
+        self.uses_char_shadow = false;
     }
 }

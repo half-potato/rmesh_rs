@@ -1,8 +1,11 @@
 // Shared full-face BVH recovery/re-entry for legacy and energy light baking.
 const FACES=array<vec4u,4>(vec4u(0,2,1,3),vec4u(1,2,3,0),vec4u(0,3,2,1),vec4u(3,0,1,2));
-fn vertex(i:u32)->vec3f { return vec3f(vertices[3*i],vertices[3*i+1],vertices[3*i+2]); }
+fn vertex(i:u32)->vec3f { return vec3f(vertices[3u*i],vertices[3u*i+1u],vertices[3u*i+2u]); }
 fn normal(i:u32)->vec3f { return vec3f(normals[3*i],normals[3*i+1],normals[3*i+2]); }
-fn tet(t:u32)->array<vec3f,4> { return array<vec3f,4>(vertex(indices[4*t]),vertex(indices[4*t+1]),vertex(indices[4*t+2]),vertex(indices[4*t+3])); }
+fn tet(t:u32)->array<vec3f,4> {
+    let ids=indices[t];
+    return array<vec3f,4>(vertex(ids.x),vertex(ids.y),vertex(ids.z),vertex(ids.w));
+}
 fn unit(a:vec3f)->vec3f { return a/max(length(a),1e-30); }
 fn inside(p:vec3f,t:i32)->bool {
     if(t<0){return false;}
@@ -49,9 +52,9 @@ fn bvh(o:vec3f,d:vec3f,far:f32)->Hit {
             let count=u32(node.right);
             for(var i=0u;i<count;i++){
                 let packed=shadow_face(begin+i);
-                let base=(packed>>2u)*4u;
+                let ids=indices[packed>>2u];
                 let f=FACES[packed&3u];
-                let t=triangle(o,d,vertex(indices[base+f.x]),vertex(indices[base+f.y]),vertex(indices[base+f.z]));
+                let t=triangle(o,d,vertex(ids[f.x]),vertex(ids[f.y]),vertex(ids[f.z]));
                 if(t>=0.0 && (t<hit.distance || (t==hit.distance && packed<bitcast<u32>(hit.face)))){hit=Hit(t,i32(packed));}
             }
         } else {
@@ -99,17 +102,18 @@ fn bvh(o:vec3f,d:vec3f,far:f32)->Hit {
 fn classify(p:vec3f,packed:i32)->i32 {
     if(packed<0){return -1;}
     let t=u32(packed)>>2u; if(inside(p,i32(t))){return i32(t);}
-    let next=neighbors[t*4u+(u32(packed)&3u)]; if(inside(p,next)){return next;}
+    let next=neighbors[t][u32(packed)&3u]; if(inside(p,next)){return next;}
     return -1;
 }
 struct Segment { end:f32, cell:i32, next:i32, hit:bool }
 fn segment(o:vec3f,d:vec3f,t:f32,far:f32,current:i32)->Segment {
     if(current>=0){
-        let base=u32(current)*4u;
-        let v0=vertex(indices[base]);
-        let v1=vertex(indices[base+1u]);
-        let v2=vertex(indices[base+2u]);
-        let v3=vertex(indices[base+3u]);
+        let ucur=u32(current);
+        let ids=indices[ucur];
+        let v0=vertex(ids.x);
+        let v1=vertex(ids.y);
+        let v2=vertex(ids.z);
+        let v3=vertex(ids.w);
         let e1=v1-v0;
         let e2=v2-v0;
         let e3=v3-v0;
@@ -135,7 +139,7 @@ fn segment(o:vec3f,d:vec3f,t:f32,far:f32,current:i32)->Segment {
         // cell contributes zero length. Boundary-only BVH recovery cannot
         // recover an internal crossing, and would otherwise leak light.
         if(face>=0){
-            let end=max(t,min(best,far));var next=-1;let candidate=neighbors[base+u32(face)];
+            let end=max(t,min(best,far));var next=-1;let candidate=neighbors[ucur][u32(face)];
             if(candidate>=0 && (shadow_boundary_only() || inside(o+d*(end+shadow_epsilon()),candidate))){next=candidate;}
             return Segment(end,current,next,true);
         }
@@ -148,7 +152,7 @@ fn segment(o:vec3f,d:vec3f,t:f32,far:f32,current:i32)->Segment {
         let cell=u32(hit.face)>>2u;let f=u32(hit.face)&3u;let ids=FACES[f];let vs=tet(cell);
         var n=cross(vs[ids.y]-vs[ids.x],vs[ids.z]-vs[ids.x]);
         if(dot(n,vs[ids.w]-vs[ids.x])>0.0){n=-n;}
-        let neighbor=neighbors[4u*cell+f];
+        let neighbor=neighbors[cell][f];
         if(dot(n,d)<0.0){return Segment(end,neighbor,i32(cell),true);}
         return Segment(end,i32(cell),neighbor,true);
     }
@@ -156,14 +160,24 @@ fn segment(o:vec3f,d:vec3f,t:f32,far:f32,current:i32)->Segment {
 }
 fn visibility(p:vec3f,d:vec3f,far:f32,cell:i32)->f32 {
     var t=0.0;var tau=0.0;var current=cell;
-    for(var step=0u;step<shadow_limit();step++){
+    let cutoff=shadow_cutoff();
+    let limit=shadow_limit();
+    let active_n=active_tet_count();
+    for(var step=0u;step<limit;step++){
         // Empty cells still have valid adjacency. Keep walking them; dropping
         // the cell here forces an expensive BVH search at every empty cell.
         let seg=segment(p,d,t,far,current);
         if(!seg.hit){return exp(-tau);}
-        if(seg.cell>=0 && u32(seg.cell)<active_tet_count()){tau+=max(density[u32(seg.cell)],0.0)*(seg.end-t);}
+        if(seg.cell>=0 && u32(seg.cell)<active_n){tau+=max(density[u32(seg.cell)],0.0)*(seg.end-t);}
         t=seg.end;current=seg.next;
-        if(t>=far || tau>=shadow_cutoff()){return exp(-tau);}
+        if(t>=far || tau>=cutoff){return exp(-tau);}
     }
     return 0.0;
+}
+fn load_cached_v(id:u32,c_ids:vec4u,cv0:vec3f,cv1:vec3f,cv2:vec3f,cv3:vec3f)->vec3f {
+    if(id==c_ids.x){return cv0;}
+    if(id==c_ids.y){return cv1;}
+    if(id==c_ids.z){return cv2;}
+    if(id==c_ids.w){return cv3;}
+    return vertex(id);
 }

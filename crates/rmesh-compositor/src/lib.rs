@@ -12,6 +12,7 @@ pub use compositor_pass::{
 pub use geometry::{MeshSlice, PrimitiveGeometry, PrimitiveVertex};
 pub use material::{MaterialDef, MaterialRegistry, PbrMaterial, TextureData};
 pub use primitive_pass::{
-    record_collision_debug_pass, record_primitive_pass, MrtViews, PrimitivePipeline,
-    PrimitiveTargets,
+    record_character_shadow_pass, record_collision_debug_pass, record_contact_shadow_pass,
+    record_primitive_pass, record_primitive_pass_lit, CharShadowUniforms, CharacterShadowMap,
+    ContactShadow, MrtViews, PrimitivePipeline, PrimitiveTargets, SceneLamp, SceneLightUniforms,
 };

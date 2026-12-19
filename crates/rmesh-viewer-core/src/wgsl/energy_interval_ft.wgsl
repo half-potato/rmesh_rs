@@ -59,6 +59,63 @@ struct EnvUniform { params0: vec4<f32>, params1: vec4<f32> };
 @group(1) @binding(13) var<storage, read> ft_material: array<u32>;
 @group(1) @binding(14) var<storage, read> ft_normal: array<u32>;
 
+struct CharShadowUniform {
+    shadow_vp: mat4x4<f32>,
+    params: vec4<f32>,   // (strength, bias, texel_size, enabled)
+    contact: vec4<f32>,  // (feet_x, feet_y, feet_z, contact_radius)
+    extra: vec4<f32>,    // (contact_strength, light_is_spot, pcf_radius_texels, sky_tint)
+};
+
+// Group 2: optional real-time character shadow map (0 storage buffers).
+@group(2) @binding(0) var<uniform> char_shadow: CharShadowUniform;
+@group(2) @binding(1) var char_shadow_tex: texture_depth_2d;
+@group(2) @binding(2) var char_shadow_sampler: sampler_comparison;
+
+fn eval_char_shadow(p: vec3<f32>) -> vec2<f32> {
+    if (char_shadow.params.w < 0.5) {
+        return vec2<f32>(0.0);
+    }
+    var cast_occ = 0.0;
+    let clip = char_shadow.shadow_vp * vec4<f32>(p, 1.0);
+    if (clip.w > 1e-4) {
+        let ndc = clip.xyz / clip.w;
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x > 0.01 && uv.x < 0.99 && uv.y > 0.01 && uv.y < 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
+            let z_cmp = ndc.z - char_shadow.params.y;
+            let r = char_shadow.params.z * max(char_shadow.extra.z, 0.5);
+            var vis = 0.0;
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(-r, -r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(0.0, -r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(r, -r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(-r, 0.0), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv, z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(r, 0.0), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(-r, r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(0.0, r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(r, r), z_cmp);
+            vis /= 9.0;
+            let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+            let fade = smoothstep(0.01, 0.07, edge);
+            cast_occ = (1.0 - vis) * fade;
+        }
+    }
+    var contact_occ = 0.0;
+    let c_rad = max(char_shadow.contact.w, 1e-4);
+    let c_str = char_shadow.extra.x;
+    if (c_str > 0.001) {
+        let d = p - char_shadow.contact.xyz;
+        let r2 = dot(d.xy, d.xy) / (c_rad * c_rad);
+        let z2 = (d.z * d.z) / ((0.35 * c_rad) * (0.35 * c_rad));
+        contact_occ = exp(-(r2 + z2)) * c_str;
+    }
+    return vec2<f32>(cast_occ, contact_occ);
+}
+
+fn char_shadow_tint(occ: f32, strength: f32, sky_tint: f32) -> vec3<f32> {
+    let s = clamp(occ * strength, 0.0, 0.96);
+    return vec3<f32>(1.0 - s, 1.0 - s * (1.0 - 0.04 * sky_tint), 1.0 - s * (1.0 - 0.12 * sky_tint));
+}
+
 fn unpack_dn_ft(u: u32) -> vec3<f32> {
     return vec3<f32>(
         (f32(u & 0xffu) - 128.0) / 127.0,
@@ -250,7 +307,15 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
 
     // Fast path 1: untextured low-curvature matte tet — zero storage loads, pure Gouraud.
     if (in.chart_info.x == 0xffffffffu) {
-        return vec4<f32>(vec3<f32>(diff_int), alpha) * in.params.z;
+        var rgb_fast = vec3<f32>(diff_int);
+        if (char_shadow.params.w > 0.5) {
+            let c2w_f = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
+            let p_f = uniforms.cam_pos_pad.xyz + (c2w_f * vec3<f32>(ray_xy, 1.0)) * z_f;
+            let occ_f = eval_char_shadow(p_f);
+            let tint_f = char_shadow_tint(occ_f.x, char_shadow.params.x, char_shadow.extra.w);
+            rgb_fast *= tint_f * (1.0 - occ_f.y);
+        }
+        return vec4<f32>(rgb_fast, alpha) * in.params.z;
     }
 
     var s_front = in.s_front_b2.xyz * sf_f;
@@ -328,10 +393,18 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
 
     let hdri_spec_scale = env_params.params0.x * env_params.params1.y;
     let do_direct_px = snapshot.lights >= 1u && snapshot.lights <= 4u;
+    let do_char_shadow = char_shadow.params.w > 0.5;
     var direct = vec3<f32>(0.0);
     var hdri_spec = vec3<f32>(0.0);
+    var world_p = vec3<f32>(0.0);
+    var have_world_p = false;
 
-    if (do_direct_px || hdri_spec_scale > 0.0) {
+    if (do_direct_px || hdri_spec_scale > 0.0 || do_char_shadow) {
+        let c2w = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
+        let ray_world = c2w * vec3<f32>(ray_xy, 1.0);
+        world_p = uniforms.cam_pos_pad.xyz + ray_world * z_f;
+        have_world_p = true;
+        if (do_direct_px || hdri_spec_scale > 0.0) {
         var m = unpack_material_ft(cell_materials[in.tet_id]);
         if (has_chart && ft_info.y != 0u) {
             m.roughness = 0.04 + 0.96 * chart_rough_u;
@@ -341,9 +414,7 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
             m.f0 = mat_v.xyz;
             m.retro = mat_v.w;
         }
-        let c2w = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
-        let ray_world = c2w * vec3<f32>(ray_xy, 1.0);
-        let p = uniforms.cam_pos_pad.xyz + ray_world * z_f;
+        let p = world_p;
         let v = -energy_unit(ray_world);
         let n_vec = vec3<f32>(in.n_sky.xyz);
         let n_len = length(n_vec);
@@ -416,11 +487,28 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
                    + C_o * (1.0 - eo_lut.x) * env_broad)
                 * (hdri_spec_scale * spec_ao * back_fade);
         }
+        }
     }
 
     // diff_int carries HDRI diffuse (when lights <= 4) or direct+HDRI diffuse (when lights > 4).
     // spec_int carries probe specular (when lights <= 4) or direct+probe specular (when lights > 4).
-    let rgb = vec3<f32>(diff_int) * albedo + (direct + hdri_spec) * alpha + vec3<f32>(spec_int);
+    var rgb: vec3<f32>;
+    if (do_char_shadow && have_world_p) {
+        let occ = eval_char_shadow(world_p);
+        let ao_mul = 1.0 - occ.y;
+        if (char_shadow.extra.y > 0.5) {
+            let direct_mul = (1.0 - clamp(occ.x * 0.94, 0.0, 0.96)) * ao_mul;
+            let amb_mul = (1.0 - clamp(occ.x * char_shadow.params.x, 0.0, 0.88)) * ao_mul;
+            rgb = (vec3<f32>(diff_int) * albedo + hdri_spec * alpha + vec3<f32>(spec_int)) * amb_mul
+                + direct * (alpha * direct_mul);
+        } else {
+            let env_mul = char_shadow_tint(occ.x, char_shadow.params.x, char_shadow.extra.w) * ao_mul;
+            rgb = (vec3<f32>(diff_int) * albedo + hdri_spec * alpha) * env_mul
+                + (direct * alpha + vec3<f32>(spec_int)) * ao_mul;
+        }
+    } else {
+        rgb = vec3<f32>(diff_int) * albedo + (direct + hdri_spec) * alpha + vec3<f32>(spec_int);
+    }
     return vec4<f32>(rgb, alpha) * in.params.z;
 }
 

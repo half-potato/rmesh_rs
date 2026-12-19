@@ -178,61 +178,73 @@ mod bvh_sah;
 pub fn build_boundary_bvh_sah(vertices: &[f32], indices: &[u32], neighbors: &[i32], tet_count: usize) -> BVHData {
     build_boundary_bvh_impl(vertices, indices, neighbors, tet_count, true)
 }
+
+/// Build an SAH BVH over an explicit list of packed `(tet_id << 2) | face_idx` faces
+/// (e.g. an eroded opaque density shell).
+pub fn build_face_list_bvh_sah(vertices: &[f32], indices: &[u32], faces: &[u32]) -> BVHData {
+    build_faces_bvh_impl(vertices, indices, faces.to_vec(), true)
+}
+
 fn build_boundary_bvh_impl(vertices: &[f32], indices: &[u32], neighbors: &[i32], tet_count: usize, sah: bool) -> BVHData {
-    use rmesh_util::shared::TET_FACE_INDICES;
-
-    // Collect boundary faces
     let mut boundary_faces: Vec<u32> = Vec::new();
-    let mut centroids: Vec<[f32; 3]> = Vec::new();
-    let mut aabbs: Vec<([f32; 3], [f32; 3])> = Vec::new();
-
     for tet_id in 0..tet_count {
         for face_idx in 0..4usize {
             if neighbors[tet_id * 4 + face_idx] != -1 {
                 continue;
             }
-            let packed = ((tet_id as u32) << 2) | (face_idx as u32);
-            boundary_faces.push(packed);
-
-            let fi_base = face_idx * 3;
-            let vi0 = indices[tet_id * 4 + TET_FACE_INDICES[fi_base] as usize] as usize;
-            let vi1 = indices[tet_id * 4 + TET_FACE_INDICES[fi_base + 1] as usize] as usize;
-            let vi2 = indices[tet_id * 4 + TET_FACE_INDICES[fi_base + 2] as usize] as usize;
-
-            let v0 = [
-                vertices[vi0 * 3],
-                vertices[vi0 * 3 + 1],
-                vertices[vi0 * 3 + 2],
-            ];
-            let v1 = [
-                vertices[vi1 * 3],
-                vertices[vi1 * 3 + 1],
-                vertices[vi1 * 3 + 2],
-            ];
-            let v2 = [
-                vertices[vi2 * 3],
-                vertices[vi2 * 3 + 1],
-                vertices[vi2 * 3 + 2],
-            ];
-
-            centroids.push([
-                (v0[0] + v1[0] + v2[0]) / 3.0,
-                (v0[1] + v1[1] + v2[1]) / 3.0,
-                (v0[2] + v1[2] + v2[2]) / 3.0,
-            ]);
-            aabbs.push((
-                [
-                    v0[0].min(v1[0]).min(v2[0]),
-                    v0[1].min(v1[1]).min(v2[1]),
-                    v0[2].min(v1[2]).min(v2[2]),
-                ],
-                [
-                    v0[0].max(v1[0]).max(v2[0]),
-                    v0[1].max(v1[1]).max(v2[1]),
-                    v0[2].max(v1[2]).max(v2[2]),
-                ],
-            ));
+            boundary_faces.push(((tet_id as u32) << 2) | (face_idx as u32));
         }
+    }
+    build_faces_bvh_impl(vertices, indices, boundary_faces, sah)
+}
+
+fn build_faces_bvh_impl(vertices: &[f32], indices: &[u32], mut boundary_faces: Vec<u32>, sah: bool) -> BVHData {
+    use rmesh_util::shared::TET_FACE_INDICES;
+
+    let mut centroids: Vec<[f32; 3]> = Vec::with_capacity(boundary_faces.len());
+    let mut aabbs: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(boundary_faces.len());
+
+    for &packed in &boundary_faces {
+        let tet_id = (packed >> 2) as usize;
+        let face_idx = (packed & 3) as usize;
+        let fi_base = face_idx * 3;
+        let vi0 = indices[tet_id * 4 + TET_FACE_INDICES[fi_base] as usize] as usize;
+        let vi1 = indices[tet_id * 4 + TET_FACE_INDICES[fi_base + 1] as usize] as usize;
+        let vi2 = indices[tet_id * 4 + TET_FACE_INDICES[fi_base + 2] as usize] as usize;
+
+        let v0 = [
+            vertices[vi0 * 3],
+            vertices[vi0 * 3 + 1],
+            vertices[vi0 * 3 + 2],
+        ];
+        let v1 = [
+            vertices[vi1 * 3],
+            vertices[vi1 * 3 + 1],
+            vertices[vi1 * 3 + 2],
+        ];
+        let v2 = [
+            vertices[vi2 * 3],
+            vertices[vi2 * 3 + 1],
+            vertices[vi2 * 3 + 2],
+        ];
+
+        centroids.push([
+            (v0[0] + v1[0] + v2[0]) / 3.0,
+            (v0[1] + v1[1] + v2[1]) / 3.0,
+            (v0[2] + v1[2] + v2[2]) / 3.0,
+        ]);
+        aabbs.push((
+            [
+                v0[0].min(v1[0]).min(v2[0]),
+                v0[1].min(v1[1]).min(v2[1]),
+                v0[2].min(v1[2]).min(v2[2]),
+            ],
+            [
+                v0[0].max(v1[0]).max(v2[0]),
+                v0[1].max(v1[1]).max(v2[1]),
+                v0[2].max(v1[2]).max(v2[2]),
+            ],
+        ));
     }
 
     let n_faces = boundary_faces.len();

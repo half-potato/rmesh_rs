@@ -250,6 +250,62 @@ impl CollisionMesh {
         Self::from_boundary(&scene_data.vertices, &scene_data.indices, &boundary, threshold)
     }
 
+    /// Same as [`build`] but thresholds per-tet optical opacity (`tet_alphas`, in `[0, 1]`)
+    /// with optional morphological erosion, ignoring wispy air-halo tets above visible surfaces.
+    pub fn build_alpha(
+        scene_data: &rmesh_data::SceneData,
+        alpha_threshold: f32,
+        erosion_steps: u32,
+    ) -> Self {
+        let alphas = tet_alphas(
+            &scene_data.vertices,
+            &scene_data.indices,
+            &scene_data.densities,
+            scene_data.tet_count as usize,
+        );
+        let boundary = extract_boundary_faces(
+            &scene_data.indices,
+            &alphas,
+            scene_data.tet_count as usize,
+            alpha_threshold,
+            erosion_steps,
+        );
+        Self::from_boundary(
+            &scene_data.vertices,
+            &scene_data.indices,
+            &boundary,
+            alpha_threshold,
+        )
+    }
+
+    /// Same as [`build_alpha`] reusing precomputed tet adjacency.
+    pub fn build_alpha_with_adj(
+        scene_data: &rmesh_data::SceneData,
+        neighbors: &[i32],
+        alpha_threshold: f32,
+        erosion_steps: u32,
+    ) -> Self {
+        let alphas = tet_alphas(
+            &scene_data.vertices,
+            &scene_data.indices,
+            &scene_data.densities,
+            scene_data.tet_count as usize,
+        );
+        let boundary = extract_boundary_faces_adj(
+            neighbors,
+            &alphas,
+            scene_data.tet_count as usize,
+            alpha_threshold,
+            erosion_steps,
+        );
+        Self::from_boundary(
+            &scene_data.vertices,
+            &scene_data.indices,
+            &boundary,
+            alpha_threshold,
+        )
+    }
+
     /// Same as [`build`] but takes the raw slices directly — used by the
     /// async background rebuild path which moves owned `Vec`s into a thread.
     pub fn build_from_slices(
@@ -418,6 +474,204 @@ impl CollisionMesh {
     pub fn triangle_count(&self) -> usize {
         self.triangles.len()
     }
+
+    /// World-space bounding box of the collision mesh, or `None` if empty.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.bvh.first().map(|root| (root.aabb_min, root.aabb_max))
+    }
+
+    /// Probe downward along `+Z` (COLMAP gravity) from `pos.z - max_up` to `pos.z + max_down`
+    /// to find the highest walkable floor surface (`|normal.z| >= min_up_dot`).
+    /// Returns `(ground_z, upward_normal)` where `upward_normal.z <= 0`.
+    pub fn ground_probe(
+        &self,
+        pos: Vec3,
+        max_up: f32,
+        max_down: f32,
+        min_up_dot: f32,
+    ) -> Option<(f32, Vec3)> {
+        if self.bvh.is_empty() {
+            return None;
+        }
+        let origin = Vec3::new(pos.x, pos.y, pos.z - max_up);
+        let dir = Vec3::Z;
+        let max_t = (max_up + max_down).max(1e-4);
+        let inv_dir = Vec3::new(1e20, 1e20, 1.0);
+
+        let mut best_dist = f32::INFINITY;
+        let mut hit: Option<(f32, Vec3)> = None;
+        let mut stack = [0u32; 64];
+        stack[0] = 0;
+        let mut sp = 1;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.bvh[stack[sp] as usize];
+            if !ray_aabb(origin, inv_dir, node.aabb_min, node.aabb_max, max_t) {
+                continue;
+            }
+            if node.is_leaf() {
+                let start = node.first as usize;
+                let count = node.count_or_right as usize;
+                for i in start..start + count {
+                    let ti = self.tri_order[i] as usize;
+                    let n = self.normals[ti];
+                    // Only accept upward-facing floor surfaces (COLMAP -Z up => outward n.z < 0)
+                    // so we never snap onto the underside/ceiling of overhead foliage or floaters.
+                    if n.z > -min_up_dot {
+                        continue;
+                    }
+                    let [v0, v1, v2] = self.triangles[ti];
+                    if let Some(t) = ray_triangle(origin, dir, v0, v1, v2) {
+                        if t > 0.0 && t <= max_t {
+                            let hit_z = origin.z + t;
+                            // Prefer the walkable surface closest to the query Z (with a slight
+                            // penalty for stepping up) so overhead floater tets never ratchet
+                            // a walking character upward.
+                            let dz = hit_z - pos.z;
+                            let score = if dz < 0.0 { -dz * 1.6 } else { dz };
+                            if score < best_dist {
+                                best_dist = score;
+                                hit = Some((hit_z, n));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let left = node.first;
+                let right = node.count_or_right & !(1 << 31);
+                if sp + 2 <= stack.len() {
+                    stack[sp] = left;
+                    sp += 1;
+                    stack[sp] = right;
+                    sp += 1;
+                }
+            }
+        }
+
+        hit
+    }
+
+    /// Test whether the open segment `(a, b)` is occluded by the collision mesh
+    /// (with `margin` trimmed from each endpoint to avoid self-intersection).
+    pub fn segment_occluded(&self, a: Vec3, b: Vec3, margin: f32) -> bool {
+        let delta = b - a;
+        let dist = delta.length();
+        if dist <= 2.0 * margin + 1e-5 {
+            return false;
+        }
+        let dir = delta / dist;
+        self.ray_intersect(a + dir * margin, dir, dist - 2.0 * margin)
+            .is_some()
+    }
+
+    /// Iteratively push a sphere `(center, radius)` out of overlapping collision triangles.
+    /// Returns `(resolved_center, accumulated_push_normal)`.
+    pub fn sphere_depentrate(&self, mut center: Vec3, radius: f32) -> (Vec3, Vec3) {
+        if self.bvh.is_empty() || radius <= 0.0 {
+            return (center, Vec3::ZERO);
+        }
+        let r_sq = radius * radius;
+        let mut total_push = Vec3::ZERO;
+        let mut stack = [0u32; 64];
+
+        for _ in 0..3 {
+            let mut moved = false;
+            let bmin = center - Vec3::splat(radius);
+            let bmax = center + Vec3::splat(radius);
+            stack[0] = 0;
+            let mut sp = 1;
+
+            while sp > 0 {
+                sp -= 1;
+                let node = &self.bvh[stack[sp] as usize];
+                if node.aabb_max.x < bmin.x
+                    || node.aabb_min.x > bmax.x
+                    || node.aabb_max.y < bmin.y
+                    || node.aabb_min.y > bmax.y
+                    || node.aabb_max.z < bmin.z
+                    || node.aabb_min.z > bmax.z
+                {
+                    continue;
+                }
+                if node.is_leaf() {
+                    let start = node.first as usize;
+                    let count = node.count_or_right as usize;
+                    for i in start..start + count {
+                        let ti = self.tri_order[i] as usize;
+                        let [v0, v1, v2] = self.triangles[ti];
+                        let closest = closest_point_on_triangle(center, v0, v1, v2);
+                        let diff = center - closest;
+                        let d_sq = diff.length_squared();
+                        if d_sq < r_sq && d_sq > 1e-12 {
+                            let d = d_sq.sqrt();
+                            let n = diff / d;
+                            let push = n * (radius - d);
+                            center += push;
+                            total_push += push;
+                            moved = true;
+                        }
+                    }
+                } else {
+                    let left = node.first;
+                    let right = node.count_or_right & !(1 << 31);
+                    if sp + 2 <= stack.len() {
+                        stack[sp] = left;
+                        sp += 1;
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        (center, total_push)
+    }
+}
+
+/// Closest point on triangle `(a, b, c)` to query point `p` (Ericson, Real-Time Collision Detection).
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-12);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
 }
 
 fn v3_from(verts: &[f32], vi: usize) -> Vec3 {
@@ -605,6 +859,7 @@ pub struct FlareSystem {
     pub density_threshold: f32,
     pub show_collision_mesh: bool,
     collision_mesh: Option<CollisionMesh>,
+    walk_collision_mesh: Option<CollisionMesh>,
     last_built_threshold: f32,
     pub collision_mesh_dirty: bool,
     /// Number of custom meshes that belong to the flare model.
@@ -633,6 +888,7 @@ impl Default for FlareSystem {
             density_threshold: 0.05,
             show_collision_mesh: false,
             collision_mesh: None,
+            walk_collision_mesh: None,
             last_built_threshold: -1.0,
             collision_mesh_dirty: false,
             flare_mesh_count: 0,
@@ -727,6 +983,7 @@ impl FlareSystem {
     /// Also clears the stale mesh left over from a previously loaded scene.
     pub fn rebuild_collision_mesh(&mut self, scene_data: &rmesh_data::SceneData) {
         self.collision_mesh = None;
+        self.walk_collision_mesh = None;
         self.last_built_threshold = -1.0;
         self.ensure_collision_mesh(scene_data);
     }
@@ -805,6 +1062,7 @@ impl FlareSystem {
     /// Rebuild the collision mesh if the threshold changed or it hasn't been built yet.
     pub fn invalidate_geometry(&mut self) {
         self.collision_mesh = None;
+        self.walk_collision_mesh = None;
         self.collision_mesh_dirty = true;
     }
 
@@ -1030,6 +1288,28 @@ impl FlareSystem {
         self.collision_mesh
             .as_ref()
             .map_or(0, |m| m.triangle_count())
+    }
+
+    /// Borrow the active collision BVH if built.
+    pub fn collision_mesh(&self) -> Option<&CollisionMesh> {
+        self.collision_mesh.as_ref()
+    }
+
+    /// Borrow the optical-opacity (`alpha >= 0.35`) walkable ground collision mesh,
+    /// falling back to the raw-density collision mesh if not yet built.
+    pub fn walk_collision_mesh(&self) -> Option<&CollisionMesh> {
+        self.walk_collision_mesh
+            .as_ref()
+            .or(self.collision_mesh.as_ref())
+    }
+
+    /// Lazily build an optical-opacity (`alpha >= 0.35`) collision mesh for character grounding
+    /// so walking boots plant on the visible opaque surface rather than wispy low-density air tets.
+    pub fn ensure_walk_collision_mesh(&mut self, scene_data: &rmesh_data::SceneData) {
+        if scene_data.tet_count == 0 || self.walk_collision_mesh.is_some() {
+            return;
+        }
+        self.walk_collision_mesh = Some(CollisionMesh::build_alpha(scene_data, 0.35, 0));
     }
 
     pub fn configure_model(&mut self, scene: &rmesh_anim::GltfScene) {

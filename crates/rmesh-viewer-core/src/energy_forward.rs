@@ -204,7 +204,7 @@ fn probe_positions(scene: &SceneData, base_tets: usize, lo: Vec3, hi: Vec3) -> (
 pub struct EnergyForward {
     frame: wgpu::Buffer,
     frame_data: Frame,
-    cell_seen: wgpu::Buffer,
+    pub(crate) cell_seen: wgpu::Buffer,
     prep_lights: Pass,
     diffuse: Pass,
     capture_cache: Pass,
@@ -212,6 +212,7 @@ pub struct EnergyForward {
     visibility: Pass,
     sky_visibility: Pass,
     visibility_ready: bool,
+    pub(crate) probes_stale: bool,
     filters: Vec<Pass>,
     prep_view: Pass,
     shade: Pass,
@@ -971,6 +972,7 @@ impl EnergyForward {
             visibility: visibility_pass,
             sky_visibility,
             visibility_ready: false,
+            probes_stale: false,
             filters,
             prep_view,
             shade,
@@ -1015,6 +1017,7 @@ impl EnergyForward {
             );
         }
     }
+    #[allow(dead_code)]
     pub fn record(
         &mut self,
         queue: &wgpu::Queue,
@@ -1022,14 +1025,28 @@ impl EnergyForward {
         eye: [f32; 3],
         generation: u64,
     ) {
+        self.record_opts(queue, encoder, eye, generation, false);
+    }
+    pub fn record_opts(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        eye: [f32; 3],
+        generation: u64,
+        defer_probe_refresh: bool,
+    ) {
         let hdri_rev = self.hdri.revision;
-        if self.last == Some((eye, generation, hdri_rev)) {
+        let unchanged = self.last == Some((eye, generation, hdri_rev));
+        if unchanged && !(self.probes_stale && !defer_probe_refresh) {
             return;
         }
         self.frame_data.eye[..3].copy_from_slice(&eye);
         queue.write_buffer(&self.frame, 0, bytemuck::bytes_of(&self.frame_data));
         let need_vis = !self.visibility_ready;
         let need_gen = need_vis || self.last.is_none_or(|(_, g, h)| g != generation || h != hdri_rev);
+        let refresh_probes = need_vis
+            || (need_gen && !defer_probe_refresh)
+            || (self.probes_stale && !defer_probe_refresh);
         if need_vis {
             encoder.clear_buffer(&self.cell_seen, 0, None);
         }
@@ -1046,11 +1063,16 @@ impl EnergyForward {
             }
             if need_gen {
                 self.prep_lights.dispatch_into(&mut pass);
+            }
+            if refresh_probes {
                 self.diffuse.dispatch_into(&mut pass);
                 self.capture.dispatch_into(&mut pass);
                 for filter in &self.filters {
                     filter.dispatch_into(&mut pass);
                 }
+                self.probes_stale = false;
+            } else if need_gen && defer_probe_refresh {
+                self.probes_stale = true;
             }
             self.prep_view.dispatch_into(&mut pass);
             self.shade.dispatch_into(&mut pass);
@@ -1060,6 +1082,7 @@ impl EnergyForward {
     pub fn invalidate(&mut self) {
         self.last = None;
         self.visibility_ready = false;
+        self.probes_stale = false;
     }
 }
 

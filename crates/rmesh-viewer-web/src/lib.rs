@@ -9,7 +9,18 @@ use rmesh_viewer_core::quality::{QualityPreset, SortMode};
 use wasm_bindgen::prelude::*;
 use wgpu::util::DeviceExt;
 
-use rmesh_compositor::record_primitive_pass;
+use rmesh_compositor::{
+    record_character_shadow_pass, record_primitive_pass_lit, CharacterShadowMap, MaterialRegistry,
+    PrimitiveGeometry, PrimitivePipeline, PrimitiveTargets,
+};
+use rmesh_viewer_core::{
+    assets::{update_skinned_model, SkinningScratch},
+    game::{
+        build_primitive_scene_lighting, compute_character_shadow_uniforms, AiWalker,
+        FirstPersonPlayer, MoveInput, ThirdPersonController,
+    },
+    light_bake::BakeQuality,
+};
 use rmesh_interact::{InteractEvent, InteractResult, PrimitiveKind};
 use rmesh_render::{
     create_blit_bind_group, create_compute_bind_group, create_compute_interval_gen_bind_group,
@@ -35,7 +46,6 @@ use std::sync::Arc;
 
 use glam::Vec3;
 
-use rmesh_compositor::{MaterialRegistry, PrimitiveGeometry, PrimitivePipeline, PrimitiveTargets};
 use rmesh_interact::{InteractContext, InteractKey, Primitive, TransformInteraction};
 
 #[wasm_bindgen(start)]
@@ -148,6 +158,7 @@ pub struct WebViewer {
     primitive_geometry: PrimitiveGeometry,
     primitive_pipeline: PrimitivePipeline,
     primitive_targets: PrimitiveTargets,
+    char_shadow_map: CharacterShadowMap,
     material_registry: MaterialRegistry,
     show_primitives: bool,
     // Interaction
@@ -167,6 +178,14 @@ pub struct WebViewer {
     flare_model: Option<rmesh_anim::GltfScene>,
     animation: Option<rmesh_anim::GltfScene>,
     animation_offsets: (usize, usize),
+    walker_model: Option<rmesh_anim::GltfScene>,
+    walker_offsets: (usize, usize),
+    skinning_scratch: SkinningScratch,
+    player: Option<FirstPersonPlayer>,
+    third_person: Option<ThirdPersonController>,
+    walker: Option<AiWalker>,
+    move_input: MoveInput,
+    scene_light_bg: Option<wgpu::BindGroup>,
     vertex_grab: Option<VertexGrab>,
     pbd_pipelines: Option<rmesh_pbd::PbdPipelines>,
     max_storage_buffer_bytes: u64,
@@ -278,7 +297,11 @@ impl WebViewer {
 
         log::info!("Compiling shader pipelines...");
         let pipelines = ForwardPipelines::new_baked(&device, formats);
-        let compute_interval_pipelines = ComputeIntervalPipelines::new_baked(&device, formats);
+        let mut compute_interval_pipelines = ComputeIntervalPipelines::new_baked(&device, formats);
+        let char_shadow_map = CharacterShadowMap::new(&device, 1024);
+        let char_shadow_bg = char_shadow_map
+            .create_receiver_bind_group(&device, &compute_interval_pipelines.char_shadow_bgl);
+        compute_interval_pipelines.set_character_shadow_bind_group(Some(char_shadow_bg));
         let blit_pipeline = BlitPipeline::new(&device, surface_format);
         let skybox_blit_pipeline = SkyboxBlitPipeline::new(&device, surface_format);
         let skybox_blit_uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -351,6 +374,7 @@ impl WebViewer {
             primitive_geometry,
             primitive_pipeline,
             primitive_targets,
+            char_shadow_map,
             material_registry,
             show_primitives: true,
             interaction: TransformInteraction::new(),
@@ -366,6 +390,14 @@ impl WebViewer {
             flare_model: None,
             animation: None,
             animation_offsets: (0, 0),
+            walker_model: None,
+            walker_offsets: (0, 0),
+            skinning_scratch: SkinningScratch::default(),
+            player: None,
+            third_person: None,
+            walker: None,
+            move_input: MoveInput::default(),
+            scene_light_bg: None,
             vertex_grab: None,
             pbd_pipelines: None,
             max_storage_buffer_bytes: adapter_limits.max_storage_buffer_binding_size as u64,
@@ -553,13 +585,75 @@ impl WebViewer {
 
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.1);
         self.last_frame = web_time::Instant::now();
-        if self.vertex_grab.is_none() && (self.flares.show_collision_mesh || self.flares.flare_count() > 0) {
+        let need_collision = self.flares.show_collision_mesh
+            || self.flares.flare_count() > 0
+            || self.player.is_some()
+            || self.third_person.is_some()
+            || self.walker.as_ref().is_some_and(|w| w.enabled);
+        if self.vertex_grab.is_none() && need_collision {
             self.flares.ensure_collision_mesh(&scene.arrays);
+            if self.player.is_some()
+                || self.third_person.is_some()
+                || self.walker.as_ref().is_some_and(|w| w.enabled)
+            {
+                self.flares.ensure_walk_collision_mesh(&scene.arrays);
+            }
             self.flares.upload_collision_debug(&self.device, &mut self.primitive_geometry);
         }
         self.flares.tick(dt, &mut self.primitives, &scene.arrays);
+        if let Some(tp) = &mut self.third_person {
+            tp.tick(
+                dt,
+                self.move_input,
+                self.flares.walk_collision_mesh(),
+                self.walker_model.as_mut(),
+            );
+            self.move_input.jump = false;
+            let (eye, yaw, pitch) = tp.camera_view_params(self.flares.walk_collision_mesh());
+            self.camera.set_first_person(eye, yaw, pitch);
+            if let Some(wmodel) = &self.walker_model {
+                update_skinned_model(
+                    &self.queue,
+                    &self.primitive_geometry,
+                    wmodel,
+                    self.walker_offsets.0,
+                    &mut self.skinning_scratch,
+                );
+            }
+        } else {
+            if let Some(player) = &mut self.player {
+                player.tick(dt, self.move_input, self.flares.walk_collision_mesh());
+                self.move_input.jump = false;
+                self.camera
+                    .set_first_person(player.eye_position(), player.yaw, player.pitch);
+            }
+            let player_feet = self
+                .player
+                .as_ref()
+                .map(|p| p.feet_pos)
+                .unwrap_or(self.camera.position);
+            if let (Some(walker), Some(wmodel)) = (&mut self.walker, &mut self.walker_model) {
+                if walker.enabled {
+                    walker.tick(dt, player_feet, self.flares.walk_collision_mesh(), wmodel);
+                    update_skinned_model(
+                        &self.queue,
+                        &self.primitive_geometry,
+                        wmodel,
+                        self.walker_offsets.0,
+                        &mut self.skinning_scratch,
+                    );
+                }
+            }
+        }
         if let Some(animation) = &mut self.animation {
             animation.scene.update(dt);
+            update_skinned_model(
+                &self.queue,
+                &self.primitive_geometry,
+                animation,
+                self.animation_offsets.0,
+                &mut self.skinning_scratch,
+            );
         }
         let w = self.surface_config.width;
         let h = self.surface_config.height;
@@ -568,6 +662,7 @@ impl WebViewer {
         let view_mat = self.camera.view_matrix();
         let proj_mat = self.camera.projection_matrix(aspect);
         let vp = proj_mat * view_mat;
+        scene.light_bake.set_view_proj(vp.to_cols_array_2d());
         let ctx = InteractContext {
             view_matrix: view_mat,
             proj_matrix: proj_mat,
@@ -576,6 +671,22 @@ impl WebViewer {
         };
         let preview = self.interaction.preview_transform(&ctx);
         let selected = self.interaction.selected();
+        let mut bake_primitives = self.primitives.clone();
+        if let Some(tp) = &self.third_person {
+            if let Some(fl) = tp.flashlight_primitive() {
+                bake_primitives.push(fl);
+            }
+            if let Some(lan) = tp.lantern_primitive() {
+                bake_primitives.push(lan);
+            }
+        } else {
+            if let Some(flashlight) = self.player.as_ref().and_then(|p| p.flashlight_primitive()) {
+                bake_primitives.push(flashlight);
+            }
+            if let Some(lantern) = self.walker.as_ref().and_then(|w| w.lantern_primitive()) {
+                bake_primitives.push(lantern);
+            }
+        }
         let mut render_primitives = self.primitives.clone();
         if let (Some(rmesh_interact::Selection::Primitive(i)), Some(transform)) =
             (selected, preview)
@@ -592,6 +703,18 @@ impl WebViewer {
                 _ => animation.scene.render_primitives(),
             };
             render_primitives.extend(animated);
+        }
+        let mut walker_primitives = Vec::new();
+        if self.third_person.is_some() {
+            if let Some(wmodel) = &self.walker_model {
+                walker_primitives = wmodel.scene.render_primitives();
+                render_primitives.extend(walker_primitives.iter().cloned());
+            }
+        } else if let (Some(walker), Some(wmodel)) = (&self.walker, &self.walker_model) {
+            if walker.enabled {
+                walker_primitives = wmodel.scene.render_primitives();
+                render_primitives.extend(walker_primitives.iter().cloned());
+            }
         }
 
         let inv_view = view_mat.inverse();
@@ -724,12 +847,60 @@ impl WebViewer {
                 &self.queue,
                 &mut encoder2,
                 &scene.material,
-                &self.primitives,
+                &bake_primitives,
                 pos,
             );
         }
 
-        record_primitive_pass(
+        let hdri_opt = scene.light_bake.hdri_settings();
+        let active_char_pose = if let Some(tp) = &self.third_person {
+            Some((tp.position, tp.scale, tp.torso_position()))
+        } else {
+            self.walker
+                .as_ref()
+                .filter(|w| w.enabled)
+                .map(|w| (w.position, w.scale, w.torso_position()))
+        };
+        let shadow_probe = active_char_pose.map(|(_, _, torso)| torso);
+        let prim_lighting = build_primitive_scene_lighting(
+            self.camera.position,
+            hdri_opt,
+            &bake_primitives,
+            self.flares.collision_mesh(),
+            shadow_probe,
+        );
+        self.primitive_pipeline
+            .update_scene_lighting(&self.queue, &prim_lighting);
+
+        if self.show_primitives && !walker_primitives.is_empty() {
+            if let Some((feet_pos, scale, _)) = active_char_pose {
+                if let Some((shadow_vp, shadow_u)) = compute_character_shadow_uniforms(
+                    feet_pos,
+                    1.78 * scale,
+                    hdri_opt,
+                    &bake_primitives,
+                    self.char_shadow_map.resolution,
+                ) {
+                    self.char_shadow_map.update_uniforms(&self.queue, &shadow_u);
+                    record_character_shadow_pass(
+                        &mut encoder2,
+                        &self.queue,
+                        &self.char_shadow_map,
+                        &self.primitive_geometry,
+                        &walker_primitives,
+                        &shadow_vp,
+                    );
+                } else {
+                    self.char_shadow_map.disable(&self.queue);
+                }
+            } else {
+                self.char_shadow_map.disable(&self.queue);
+            }
+        } else {
+            self.char_shadow_map.disable(&self.queue);
+        }
+
+        record_primitive_pass_lit(
             &mut encoder2,
             &self.queue,
             &self.primitive_pipeline,
@@ -744,6 +915,7 @@ impl WebViewer {
             &vp,
             None,
             Some(&self.material_registry),
+            self.scene_light_bg.as_ref(),
         );
 
         if self.flares.show_collision_mesh && self.vertex_grab.is_none() {
@@ -1193,6 +1365,358 @@ impl WebViewer {
         "NotConsumed".to_string()
     }
 
+    pub fn load_walker_model(&mut self, data: &[u8]) -> Result<(), JsValue> {
+        let mut model =
+            rmesh_anim::gltf_loader::load_gltf_bytes(data, "Walker").map_err(|e| e.to_string())?;
+        model.scene.update(0.0);
+        self.walker_model = Some(model);
+        self.walker_offsets = (0, 0);
+        self.upload_models();
+        if let (Some(walker), Some(wmodel)) = (&mut self.walker, &self.walker_model) {
+            walker.bind_clips(wmodel);
+        }
+        Ok(())
+    }
+
+    pub fn has_walker_model(&self) -> bool {
+        self.walker_model.is_some()
+    }
+
+    /// Enter grounded First-Person + AI Walker Play Mode.
+    /// Switches lighting to `Fast` (5ms interactive) for responsive live flashlight & flares.
+    pub fn enter_play_mode(&mut self) -> bool {
+        let Some(scene) = self.scene.as_mut() else {
+            return false;
+        };
+        // Switch to 5ms fast interactive light bake so handheld flashlight & torches feel instant
+        scene.light_bake.set_quality(
+            &self.device,
+            &self.queue,
+            &scene.arrays,
+            &scene.buffers,
+            BakeQuality::Fast,
+        );
+        self.flares.ensure_collision_mesh(&scene.arrays);
+        self.flares.ensure_walk_collision_mesh(&scene.arrays);
+        let cam_pos = self.camera.position;
+        let cam_fwd = -self.camera.view_matrix().inverse().col(2).truncate();
+        let dim_env = !self.hdri_active() || self.hdri_settings.intensity < 0.35;
+
+        if self.walker_model.is_some() {
+            // Default to Third-Person walk-around piloting the Soldier directly
+            let mut tp = ThirdPersonController::spawn_from_camera(
+                cam_pos,
+                cam_fwd,
+                self.flares.walk_collision_mesh(),
+                self.walker_model.as_ref(),
+            );
+            if let Some(prev_w) = &self.walker {
+                tp.set_scale(prev_w.scale);
+                tp.carry_lantern = prev_w.carry_lantern;
+            }
+            if dim_env {
+                tp.flashlight_on = true;
+            }
+            let (eye, yaw, pitch) = tp.camera_view_params(self.flares.walk_collision_mesh());
+            self.camera.set_first_person(eye, yaw, pitch);
+            self.third_person = Some(tp);
+            self.player = None;
+        } else {
+            let mut player = FirstPersonPlayer::spawn_from_camera(
+                cam_pos,
+                cam_fwd,
+                self.flares.walk_collision_mesh(),
+            );
+            if dim_env {
+                player.flashlight_on = true;
+            }
+            self.camera
+                .set_first_person(player.eye_position(), player.yaw, player.pitch);
+            self.player = Some(player);
+            self.third_person = None;
+        }
+        self.move_input = MoveInput::default();
+        self.show_primitives = true;
+        true
+    }
+
+    /// Exit Play Mode back to orbit camera.
+    pub fn exit_play_mode(&mut self) {
+        self.player = None;
+        self.third_person = None;
+        self.move_input = MoveInput::default();
+        self.camera.exit_first_person();
+    }
+
+    pub fn is_play_mode(&self) -> bool {
+        self.player.is_some() || self.third_person.is_some()
+    }
+
+    /// Toggle live between Third-Person (pilot character with spring-arm camera) and
+    /// First-Person (eye-level walk + autonomous AI walker). Returns `"third_person"` or `"first_person"`.
+    pub fn toggle_camera_perspective(&mut self) -> String {
+        if let Some(tp) = self.third_person.take() {
+            let mut player = FirstPersonPlayer::spawn_from_camera(
+                tp.current_cam_pos,
+                tp.cam_forward(),
+                self.flares.walk_collision_mesh(),
+            );
+            player.flashlight_on = tp.flashlight_on;
+            self.camera
+                .set_first_person(player.eye_position(), player.yaw, player.pitch);
+            if let Some(wmodel) = self.walker_model.as_ref() {
+                let mut w = AiWalker::spawn(
+                    player.feet_pos,
+                    player.forward(),
+                    player.eye_height,
+                    self.flares.walk_collision_mesh(),
+                    Some(wmodel),
+                );
+                w.position = tp.position;
+                w.yaw = tp.facing_yaw;
+                w.home_center = tp.position;
+                w.set_scale(tp.scale);
+                w.carry_lantern = tp.carry_lantern;
+                self.walker = Some(w);
+            }
+            self.player = Some(player);
+            "first_person".to_string()
+        } else if let Some(player) = self.player.take() {
+            let mut tp = ThirdPersonController::spawn_from_camera(
+                player.eye_position(),
+                player.forward(),
+                self.flares.walk_collision_mesh(),
+                self.walker_model.as_ref(),
+            );
+            tp.flashlight_on = player.flashlight_on;
+            if let Some(w) = &self.walker {
+                tp.position = w.position;
+                tp.facing_yaw = w.yaw;
+                tp.set_scale(w.scale);
+                tp.carry_lantern = w.carry_lantern;
+            }
+            let (eye, _) = tp.desired_camera_pose(self.flares.walk_collision_mesh());
+            tp.current_cam_pos = eye;
+            let (eye, yaw, pitch) = tp.camera_view_params(self.flares.walk_collision_mesh());
+            self.camera.set_first_person(eye, yaw, pitch);
+            self.third_person = Some(tp);
+            "third_person".to_string()
+        } else {
+            "orbit".to_string()
+        }
+    }
+
+    pub fn camera_perspective(&self) -> String {
+        if self.third_person.is_some() {
+            "third_person".to_string()
+        } else if self.player.is_some() {
+            "first_person".to_string()
+        } else {
+            "orbit".to_string()
+        }
+    }
+
+    pub fn zoom_third_person(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        if let Some(tp) = &mut self.third_person {
+            tp.zoom_delta(delta);
+        }
+    }
+
+    pub fn set_move_input(&mut self, forward: f32, right: f32, sprint: bool, jump: bool) {
+        self.move_input.forward = if forward.is_finite() { forward.clamp(-1.0, 1.0) } else { 0.0 };
+        self.move_input.right = if right.is_finite() { right.clamp(-1.0, 1.0) } else { 0.0 };
+        self.move_input.sprint = sprint;
+        if jump {
+            self.move_input.jump = true;
+        }
+    }
+
+    pub fn look_first_person(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        if let Some(tp) = &mut self.third_person {
+            tp.look_delta(dx, dy);
+            let (eye, yaw, pitch) = tp.camera_view_params(self.flares.walk_collision_mesh());
+            self.camera.set_first_person(eye, yaw, pitch);
+        } else if let Some(player) = &mut self.player {
+            player.look_delta(dx, dy);
+            self.camera
+                .set_first_person(player.eye_position(), player.yaw, player.pitch);
+        }
+    }
+
+    pub fn toggle_flashlight(&mut self) -> bool {
+        if let Some(tp) = &mut self.third_person {
+            tp.flashlight_on = !tp.flashlight_on;
+            tp.flashlight_on
+        } else if let Some(player) = &mut self.player {
+            player.flashlight_on = !player.flashlight_on;
+            player.flashlight_on
+        } else {
+            false
+        }
+    }
+
+    pub fn flashlight_enabled(&self) -> bool {
+        if let Some(tp) = &self.third_person {
+            tp.flashlight_on
+        } else {
+            self.player.as_ref().is_some_and(|p| p.flashlight_on)
+        }
+    }
+
+    pub fn set_walker_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.walker.is_none() && self.walker_model.is_some() {
+                if let Some(scene) = &self.scene {
+                    self.flares.ensure_collision_mesh(&scene.arrays);
+                    self.flares.ensure_walk_collision_mesh(&scene.arrays);
+                }
+                let (base_pos, fwd, eye_h) = if let Some(p) = &self.player {
+                    (p.feet_pos, p.forward(), p.eye_height)
+                } else {
+                    let fwd = -self.camera.view_matrix().inverse().col(2).truncate();
+                    let probe = FirstPersonPlayer::spawn_from_camera(
+                        self.camera.position,
+                        fwd,
+                        self.flares.walk_collision_mesh(),
+                    );
+                    (probe.feet_pos, fwd, probe.eye_height)
+                };
+                self.walker = Some(AiWalker::spawn(
+                    base_pos,
+                    fwd,
+                    eye_h,
+                    self.flares.walk_collision_mesh(),
+                    self.walker_model.as_ref(),
+                ));
+            }
+            if let Some(w) = &mut self.walker {
+                w.enabled = true;
+            }
+            self.show_primitives = true;
+        } else if let Some(w) = &mut self.walker {
+            w.enabled = false;
+        }
+    }
+
+    pub fn walker_enabled(&self) -> bool {
+        self.walker.as_ref().is_some_and(|w| w.enabled)
+    }
+
+    pub fn set_walker_scale(&mut self, scale: f32) {
+        if !scale.is_finite() {
+            return;
+        }
+        if let Some(tp) = &mut self.third_person {
+            tp.set_scale(scale);
+        }
+        if let Some(w) = &mut self.walker {
+            w.set_scale(scale);
+        }
+    }
+
+    pub fn walker_scale(&self) -> f32 {
+        if let Some(tp) = &self.third_person {
+            tp.scale
+        } else {
+            self.walker.as_ref().map_or(1.0, |w| w.scale)
+        }
+    }
+
+    pub fn toggle_walker_lantern(&mut self) -> bool {
+        if let Some(tp) = &mut self.third_person {
+            tp.carry_lantern = !tp.carry_lantern;
+            tp.carry_lantern
+        } else if let Some(w) = &mut self.walker {
+            w.carry_lantern = !w.carry_lantern;
+            w.carry_lantern
+        } else {
+            false
+        }
+    }
+
+    pub fn walker_lantern_enabled(&self) -> bool {
+        if let Some(tp) = &self.third_person {
+            tp.carry_lantern
+        } else {
+            self.walker.as_ref().is_some_and(|w| w.carry_lantern)
+        }
+    }
+
+    pub fn walker_state(&self) -> String {
+        if let Some(tp) = &self.third_person {
+            tp.state_label().to_string()
+        } else {
+            self.walker
+                .as_ref()
+                .map_or("Off", |w| w.state_label())
+                .to_string()
+        }
+    }
+
+    /// Respawn the AI walker on solid ground right in front of the current camera.
+    pub fn respawn_walker_ahead(&mut self) {
+        if self.walker_model.is_none() {
+            return;
+        }
+        if let Some(scene) = &self.scene {
+            self.flares.ensure_collision_mesh(&scene.arrays);
+            self.flares.ensure_walk_collision_mesh(&scene.arrays);
+        }
+        let carry = self.walker.as_ref().is_some_and(|w| w.carry_lantern);
+        let (base_pos, fwd, eye_h) = if let Some(p) = &self.player {
+            (p.feet_pos, p.forward(), p.eye_height)
+        } else {
+            let fwd = -self.camera.view_matrix().inverse().col(2).truncate();
+            let probe = FirstPersonPlayer::spawn_from_camera(
+                self.camera.position,
+                fwd,
+                self.flares.walk_collision_mesh(),
+            );
+            (probe.feet_pos, fwd, probe.eye_height)
+        };
+        let mut w = AiWalker::spawn(
+            base_pos,
+            fwd,
+            eye_h,
+            self.flares.walk_collision_mesh(),
+            self.walker_model.as_ref(),
+        );
+        w.carry_lantern = carry;
+        self.walker = Some(w);
+        self.show_primitives = true;
+    }
+
+    /// Command the AI walker to jog/walk over toward the player's current position.
+    pub fn call_walker(&mut self) {
+        let Some(walker) = &mut self.walker else {
+            return;
+        };
+        if !walker.enabled {
+            return;
+        }
+        let (target_base, fwd) = if let Some(p) = &self.player {
+            (p.feet_pos, p.forward())
+        } else {
+            (self.camera.orbit_target, Vec3::X)
+        };
+        let fwd_xy = Vec3::new(fwd.x, fwd.y, 0.0).normalize_or_zero();
+        let dest = target_base + fwd_xy * (1.8 * walker.scale);
+        let target = self
+            .flares
+            .walk_collision_mesh()
+            .and_then(|m| m.ground_probe(dest, 1.5 * walker.scale, 3.0 * walker.scale, 0.5))
+            .map(|(gz, _)| Vec3::new(dest.x, dest.y, gz))
+            .unwrap_or(dest);
+        walker.home_center = target;
+        walker.walk_to(target, true);
+    }
+
     pub fn load_flare_model(&mut self, data: &[u8]) -> Result<(), JsValue> {
         let model =
             rmesh_anim::gltf_loader::load_gltf_bytes(data, "Torch").map_err(|e| e.to_string())?;
@@ -1312,9 +1836,16 @@ impl WebViewer {
             return;
         };
         self.flares.ensure_collision_mesh(&scene.arrays);
-        let forward = -self.camera.view_matrix().inverse().col(2).truncate();
+        let (origin, forward) = if let Some(tp) = &self.third_person {
+            tp.throw_origin_and_dir()
+        } else {
+            (
+                self.camera.position,
+                -self.camera.view_matrix().inverse().col(2).truncate(),
+            )
+        };
         self.flares.shoot(
-            self.camera.position,
+            origin,
             forward,
             &mut self.primitives,
             &mut self.next_primitive_id,
@@ -1539,6 +2070,26 @@ impl WebViewer {
         self.scene
             .as_ref()
             .map_or(0, |s| s.light_bake.generation as u32)
+    }
+    pub fn bake_quality(&self) -> String {
+        self.scene
+            .as_ref()
+            .map_or("Exact", |s| s.light_bake.quality().label())
+            .to_string()
+    }
+    pub fn set_bake_quality(&mut self, name: &str) {
+        let Some(q) = rmesh_viewer_core::light_bake::BakeQuality::from_name(name) else {
+            return;
+        };
+        if let Some(scene) = self.scene.as_mut() {
+            scene.light_bake.set_quality(
+                &self.device,
+                &self.queue,
+                &scene.arrays,
+                &scene.buffers,
+                q,
+            );
+        }
     }
 
     pub fn has_hdri(&self) -> bool {
@@ -2013,11 +2564,18 @@ impl WebViewer {
 
     fn upload_models(&mut self) {
         let mut models = Vec::new();
+        let mut anim_slot = None;
+        let mut walker_slot = None;
         if let Some(flare) = &self.flare_model {
             models.push(flare);
         }
         if let Some(animation) = &self.animation {
+            anim_slot = Some(models.len());
             models.push(animation);
+        }
+        if let Some(walker) = &self.walker_model {
+            walker_slot = Some(models.len());
+            models.push(walker);
         }
         let bases = rmesh_viewer_core::assets::upload_models(
             &self.device,
@@ -2026,7 +2584,7 @@ impl WebViewer {
             &mut self.material_registry,
             &models,
         );
-        if let Some(animation) = &mut self.animation {
+        if let (Some(animation), Some(slot)) = (&mut self.animation, anim_slot) {
             for node in &mut animation.scene.nodes {
                 if let Some(PrimitiveKind::CustomMesh(ref mut i)) = node.mesh_kind {
                     *i -= self.animation_offsets.0;
@@ -2035,9 +2593,22 @@ impl WebViewer {
                     *i -= self.animation_offsets.1;
                 }
             }
-            let (mesh_base, material_base) = *bases.last().unwrap();
+            let (mesh_base, material_base) = bases[slot];
             rmesh_viewer_core::assets::offset_scene(&mut animation.scene, mesh_base, material_base);
             self.animation_offsets = (mesh_base, material_base);
+        }
+        if let (Some(walker), Some(slot)) = (&mut self.walker_model, walker_slot) {
+            for node in &mut walker.scene.nodes {
+                if let Some(PrimitiveKind::CustomMesh(ref mut i)) = node.mesh_kind {
+                    *i -= self.walker_offsets.0;
+                }
+                if let Some(ref mut i) = node.material_index {
+                    *i -= self.walker_offsets.1;
+                }
+            }
+            let (mesh_base, material_base) = bases[slot];
+            rmesh_viewer_core::assets::offset_scene(&mut walker.scene, mesh_base, material_base);
+            self.walker_offsets = (mesh_base, material_base);
         }
     }
 
@@ -2105,6 +2676,10 @@ impl WebViewer {
 
         // Reset camera to scene start pose on initial load only (preserve user pose during progressive streaming)
         if reset_camera {
+            self.player = None;
+            self.third_person = None;
+            self.walker = None;
+            self.move_input = MoveInput::default();
             let pos = Vec3::new(
                 scene_data.start_pose[0],
                 scene_data.start_pose[1],
@@ -2316,6 +2891,10 @@ impl WebViewer {
                 env_u,
                 &self.skybox_blit_uniform,
             )
+        });
+        self.scene_light_bg = light_bake.hdri_pbr_resources().map(|(cube, irr, samp)| {
+            self.primitive_pipeline
+                .create_scene_light_bind_group(&self.device, cube, irr, samp)
         });
 
         let arrays = Arc::new(scene_data);

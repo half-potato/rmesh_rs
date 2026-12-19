@@ -282,15 +282,26 @@ impl MaterialRegistry {
         textures: &[TextureData],
         materials: &[MaterialDef],
     ) {
-        // Upload all textures to GPU
+        // Determine which texture slots carry sRGB base color vs linear data (normal/MR/AO).
+        let mut is_srgb = vec![false; textures.len()];
+        for mat in materials {
+            if let Some(i) = mat.base_color_texture {
+                if let Some(slot) = is_srgb.get_mut(i) {
+                    *slot = true;
+                }
+            }
+        }
+
+        // Upload all textures to GPU with matching color space
         let gpu_views: Vec<wgpu::TextureView> = textures
             .iter()
             .enumerate()
             .map(|(i, tex)| {
-                // Determine if this texture is used as base_color (sRGB) or linear data.
-                // For simplicity, use Rgba8Unorm for all — the shader handles sRGB conversion
-                // via the base_color_factor multiplication. This avoids needing to track which
-                // format each image should be.
+                let format = if is_srgb[i] {
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                };
                 let gpu_tex = device.create_texture_with_data(
                     queue,
                     &wgpu::TextureDescriptor {
@@ -303,7 +314,7 @@ impl MaterialRegistry {
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        format,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                         view_formats: &[],
                     },

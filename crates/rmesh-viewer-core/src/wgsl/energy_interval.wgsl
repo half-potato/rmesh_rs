@@ -30,6 +30,57 @@ struct Uniforms {
 @group(0) @binding(1) var<storage, read> verts: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> tet_data: array<vec4<f32>>;
 
+struct CharShadowUniform {
+    shadow_vp: mat4x4<f32>,
+    params: vec4<f32>,
+    contact: vec4<f32>,
+    extra: vec4<f32>,
+};
+
+@group(1) @binding(0) var<uniform> char_shadow: CharShadowUniform;
+@group(1) @binding(1) var char_shadow_tex: texture_depth_2d;
+@group(1) @binding(2) var char_shadow_sampler: sampler_comparison;
+
+fn eval_char_shadow(p: vec3<f32>) -> vec2<f32> {
+    if (char_shadow.params.w < 0.5) {
+        return vec2<f32>(0.0);
+    }
+    var cast_occ = 0.0;
+    let clip = char_shadow.shadow_vp * vec4<f32>(p, 1.0);
+    if (clip.w > 1e-4) {
+        let ndc = clip.xyz / clip.w;
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x > 0.01 && uv.x < 0.99 && uv.y > 0.01 && uv.y < 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
+            let z_cmp = ndc.z - char_shadow.params.y;
+            let r = char_shadow.params.z * max(char_shadow.extra.z, 0.5);
+            var vis = 0.0;
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(-r, -r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(0.0, -r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(r, -r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(-r, 0.0), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv, z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(r, 0.0), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(-r, r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(0.0, r), z_cmp);
+            vis += textureSampleCompareLevel(char_shadow_tex, char_shadow_sampler, uv + vec2<f32>(r, r), z_cmp);
+            vis /= 9.0;
+            let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+            let fade = smoothstep(0.01, 0.07, edge);
+            cast_occ = (1.0 - vis) * fade;
+        }
+    }
+    var contact_occ = 0.0;
+    let c_rad = max(char_shadow.contact.w, 1e-4);
+    let c_str = char_shadow.extra.x;
+    if (c_str > 0.001) {
+        let d = p - char_shadow.contact.xyz;
+        let r2 = dot(d.xy, d.xy) / (c_rad * c_rad);
+        let z2 = (d.z * d.z) / ((0.35 * c_rad) * (0.35 * c_rad));
+        contact_occ = exp(-(r2 + z2)) * c_str;
+    }
+    return vec2<f32>(cast_occ, contact_occ);
+}
+
 struct EnergyIntervalVsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) inv_z_back: f32,
@@ -105,8 +156,20 @@ fn main_color_only(in: EnergyIntervalVsOut) -> @location(0) vec4<f32> {
     let phi_val = phi_from_alpha(od, alpha);
     let w0 = ScalarF(phi_val - alpha_t);
     let w1 = ScalarF(1.0 - phi_val);
-    let rgb = max(c_back * w0 + c_front * w1, Color3(0.0));
-    return vec4<f32>(vec3<f32>(rgb), alpha) * in.params.z;
+    var rgb = vec3<f32>(max(c_back * w0 + c_front * w1, Color3(0.0)));
+    if (char_shadow.params.w > 0.5) {
+        let c2w = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
+        let p = uniforms.cam_pos_pad.xyz + (c2w * vec3<f32>(ray_xy, 1.0)) * z_f;
+        let occ = eval_char_shadow(p);
+        let s = clamp(occ.x * char_shadow.params.x, 0.0, 0.94);
+        let tint = vec3<f32>(
+            1.0 - s,
+            1.0 - s * (1.0 - 0.04 * char_shadow.extra.w),
+            1.0 - s * (1.0 - 0.12 * char_shadow.extra.w),
+        );
+        rgb *= tint * (1.0 - occ.y);
+    }
+    return vec4<f32>(rgb, alpha) * in.params.z;
 }
 
 @fragment

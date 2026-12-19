@@ -86,8 +86,12 @@ pub struct PrimitiveGeometry {
     pub kinds: [MeshSlice; 4],
     /// Separate vertex buffer for custom meshes loaded from glTF etc.
     pub custom_vertex_buffer: Option<wgpu::Buffer>,
+    /// Optional index buffer for indexed custom meshes (e.g. dynamically skinned glTF models).
+    pub custom_index_buffer: Option<wgpu::Buffer>,
     /// Mesh slices into `custom_vertex_buffer`, indexed by `PrimitiveKind::CustomMesh(id)`.
     pub custom_meshes: Vec<MeshSlice>,
+    /// Optional index slices into `custom_index_buffer` (aligned 1:1 with `custom_meshes`).
+    pub custom_mesh_indices: Vec<Option<MeshSlice>>,
     /// Separate vertex buffer for collision debug mesh overlay.
     pub collision_vertex_buffer: Option<wgpu::Buffer>,
     pub collision_vertex_count: u32,
@@ -125,7 +129,9 @@ impl PrimitiveGeometry {
             vertex_buffer,
             kinds,
             custom_vertex_buffer: None,
+            custom_index_buffer: None,
             custom_meshes: Vec::new(),
+            custom_mesh_indices: Vec::new(),
             collision_vertex_buffer: None,
             collision_vertex_count: 0,
         }
@@ -134,30 +140,87 @@ impl PrimitiveGeometry {
     /// Upload custom mesh vertex data. Each entry is a flat triangle list.
     /// Replaces any previously loaded custom meshes.
     pub fn set_custom_meshes(&mut self, device: &wgpu::Device, meshes: &[Vec<PrimitiveVertex>]) {
-        if meshes.is_empty() || meshes.iter().all(|m| m.is_empty()) {
+        let pairs: Vec<(&[PrimitiveVertex], Option<&[u32]>)> =
+            meshes.iter().map(|m| (m.as_slice(), None)).collect();
+        self.set_custom_meshes_indexed(device, &pairs);
+    }
+
+    /// Upload custom meshes where each entry may optionally provide an index list
+    /// (allowing compact dynamic vertex updates for skeletal skinning).
+    pub fn set_custom_meshes_indexed(
+        &mut self,
+        device: &wgpu::Device,
+        meshes: &[(&[PrimitiveVertex], Option<&[u32]>)],
+    ) {
+        if meshes.is_empty() || meshes.iter().all(|(v, _)| v.is_empty()) {
             self.custom_vertex_buffer = None;
+            self.custom_index_buffer = None;
             self.custom_meshes.clear();
+            self.custom_mesh_indices.clear();
             return;
         }
 
         let mut all_verts = Vec::new();
-        let mut slices = Vec::new();
-        for mesh in meshes {
+        let mut all_indices = Vec::new();
+        let mut slices = Vec::with_capacity(meshes.len());
+        let mut idx_slices = Vec::with_capacity(meshes.len());
+        for (verts, opt_idx) in meshes {
+            let v_base = all_verts.len() as u32;
             slices.push(MeshSlice {
-                offset: all_verts.len() as u32,
-                count: mesh.len() as u32,
+                offset: v_base,
+                count: verts.len() as u32,
             });
-            all_verts.extend_from_slice(mesh);
+            all_verts.extend_from_slice(verts);
+            if let Some(indices) = opt_idx {
+                let i_base = all_indices.len() as u32;
+                idx_slices.push(Some(MeshSlice {
+                    offset: i_base,
+                    count: indices.len() as u32,
+                }));
+                all_indices.extend(indices.iter().map(|&i| i + v_base));
+            } else {
+                idx_slices.push(None);
+            }
         }
 
         self.custom_vertex_buffer = Some(device.create_buffer_init(
             &wgpu::util::BufferInitDescriptor {
                 label: Some("custom_mesh_geometry"),
                 contents: bytemuck::cast_slice(&all_verts),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             },
         ));
+        self.custom_index_buffer = if all_indices.is_empty() {
+            None
+        } else {
+            Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("custom_mesh_indices"),
+                    contents: bytemuck::cast_slice(&all_indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ))
+        };
         self.custom_meshes = slices;
+        self.custom_mesh_indices = idx_slices;
+    }
+
+    /// Dynamically overwrite the vertex slice for a custom mesh (e.g. per-frame CPU skinning).
+    pub fn update_custom_mesh_vertices(
+        &self,
+        queue: &wgpu::Queue,
+        mesh_id: usize,
+        verts: &[PrimitiveVertex],
+    ) {
+        let (Some(ref vb), Some(slice)) = (&self.custom_vertex_buffer, self.custom_meshes.get(mesh_id))
+        else {
+            return;
+        };
+        if verts.len() != slice.count as usize || verts.is_empty() {
+            return;
+        }
+        let byte_offset = slice.offset as u64 * std::mem::size_of::<PrimitiveVertex>() as u64;
+        queue.write_buffer(vb, byte_offset, bytemuck::cast_slice(verts));
     }
 
     /// Upload collision debug mesh vertex data. Pass empty slice to clear.

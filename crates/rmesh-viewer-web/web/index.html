@@ -164,6 +164,102 @@
     canvas:active {
       cursor: grabbing;
     }
+
+    #play-btn {
+      font-size: 13px;
+      font-weight: 600;
+      padding: 4px 12px;
+      background: #1f8a5b;
+      color: #fff;
+      border: 1px solid #35b57c;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    #play-btn:hover {
+      background: #27a46d;
+    }
+
+    #play-btn.active {
+      background: #b5452e;
+      border-color: #df6b52;
+    }
+
+    #crosshair {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      width: 14px;
+      height: 14px;
+      margin: -7px 0 0 -7px;
+      pointer-events: none;
+      z-index: 20;
+      display: none;
+    }
+
+    #crosshair::before,
+    #crosshair::after {
+      content: '';
+      position: absolute;
+      background: rgba(255, 255, 255, 0.85);
+      box-shadow: 0 0 3px rgba(0, 0, 0, 0.9);
+    }
+
+    #crosshair::before {
+      left: 6px;
+      top: 0;
+      width: 2px;
+      height: 14px;
+    }
+
+    #crosshair::after {
+      top: 6px;
+      left: 0;
+      width: 14px;
+      height: 2px;
+    }
+
+    #game-hud {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 20;
+      display: none;
+      gap: 12px;
+      align-items: center;
+      background: rgba(14, 16, 20, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(6px);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 12px;
+      color: #eef;
+      pointer-events: auto;
+    }
+
+    #game-hud kbd {
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 3px;
+      padding: 1px 5px;
+      font-family: monospace;
+      color: #fff;
+    }
+
+    #game-hud button {
+      padding: 3px 8px;
+      font-size: 12px;
+      background: #333;
+      color: #eee;
+      border: 1px solid #666;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    #game-hud .badge {
+      color: #8ef0a8;
+      font-weight: 600;
+    }
   </style>
 </head>
 
@@ -213,6 +309,11 @@
         </select></label>
       <label><input type="checkbox" id="shell-enabled" checked> Density shell</label>
       <label><input type="checkbox" id="importance-enabled" checked> Importance culling</label>
+      <button id="play-btn" title="Walk around in third-person (press V to switch to first-person + AI walker)">Play Mode (3rd Person)</button>
+      <label>Lighting <select id="bake-quality" style="font-size:12px;">
+          <option value="Exact">Exact</option>
+          <option value="Fast">Fast (5ms)</option>
+        </select></label>
       <span id="fps"></span>
       <span id="info"></span>
     </div>
@@ -249,6 +350,20 @@
       <button onclick="addPrimitive('spot')">Spot light</button>
       <button onclick="throwTorch()">Throw torch (L)</button>
       <button onclick="clearTorches()">Clear torches</button><br>
+      <fieldset id="game-panel" style="margin-top:4px; padding:4px 6px; border:1px solid #555; border-radius:4px;">
+        <legend style="font-size:12px;">First-Person &amp; AI Walker</legend>
+        <div style="display:flex; gap:4px; flex-wrap:wrap; align-items:center; font-size:12px;">
+          <label><input type="checkbox" id="walker-enabled"> AI Walker</label>
+          <label><input type="checkbox" id="walker-lantern"> Walker lantern</label>
+          <button type="button" id="walker-respawn">Spawn ahead</button>
+          <button type="button" id="walker-call">Call over (C)</button>
+        </div>
+        <label style="font-size:12px; display:block; margin-top:3px;">Character scale
+          <input id="walker-scale" type="range" min="0.4" max="2.0" step="0.05" value="1.0" style="width:90px">
+          <span id="walker-scale-val">1.00×</span>
+        </label>
+        <div id="walker-status" style="font-size:11px; opacity:0.8; margin-top:2px;"></div>
+      </fieldset>
       <label>Torch intensity <input id="torch-intensity" type="range" min="0.1" max="1" step="0.05" value="0.4"
           style="width:90px"> <span id="torch-intensity-val">0.40</span></label><br>
       <div id="bake-status" aria-live="polite"></div>
@@ -322,6 +437,13 @@
     <span class="mode"></span>
     <span class="axis"></span>
     <span class="numeric"></span>
+  </div>
+  <div id="crosshair"></div>
+  <div id="game-hud">
+    <span><kbd>WASD</kbd> Move · <kbd>Shift</kbd> Run · <kbd>Space</kbd> Jump · <kbd>V</kbd> 3rd/1st Cam · <kbd>Scroll</kbd> Zoom · <kbd>Click</kbd>/<kbd>L</kbd> Flare · <kbd>F</kbd> Light · <kbd>N</kbd> Lantern · <kbd>Esc</kbd> Exit</span>
+    <span id="game-hud-state" class="badge"></span>
+    <button type="button" id="toggle-cam-btn" style="background:#2b4a6f; color:#fff; border:none; border-radius:4px; padding:2px 8px; cursor:pointer; font-size:12px;">1st / 3rd (V)</button>
+    <button type="button" id="exit-play-btn">Exit Play</button>
   </div>
   <div id="status">Initializing WebGPU...</div>
   <canvas id="canvas" tabindex="0"></canvas>
@@ -451,6 +573,10 @@
           const response = await fetch('./assets/flare.gltf');
           if (response.ok) viewer.load_flare_model(new Uint8Array(await response.arrayBuffer()));
         } catch (error) { console.warn('Torch model unavailable; using light marker', error); }
+        try {
+          const response = await fetch('./assets/soldier.glb');
+          if (response.ok) viewer.load_walker_model(new Uint8Array(await response.arrayBuffer()));
+        } catch (error) { console.warn('Walker model unavailable', error); }
       } catch (e) {
         alert('WebGPU initialization failed:\n\n' + e);
         status.textContent = 'WebGPU init failed: ' + e;
@@ -759,12 +885,154 @@
         streamUrlInput.value = sample;
         try {
           await streamRmeshUrl(sample);
+          if (urlParams.get('play') === '1') enterPlayMode();
         } catch (error) { status.textContent = 'Load error: ' + error; console.error(error); }
+      }
+
+      const bakeQualitySelect = document.getElementById('bake-quality');
+      bakeQualitySelect.addEventListener('change', e => viewer.set_bake_quality(e.target.value));
+
+      const playBtn = document.getElementById('play-btn');
+      const exitPlayBtn = document.getElementById('exit-play-btn');
+      const toggleCamBtn = document.getElementById('toggle-cam-btn');
+      const crosshair = document.getElementById('crosshair');
+      const gameHud = document.getElementById('game-hud');
+      const gameHudState = document.getElementById('game-hud-state');
+      const uiRoot = document.getElementById('ui');
+      const walkerCb = document.getElementById('walker-enabled');
+      const walkerLanternCb = document.getElementById('walker-lantern');
+      const walkerScaleInput = document.getElementById('walker-scale');
+      const walkerScaleVal = document.getElementById('walker-scale-val');
+      const walkerStatus = document.getElementById('walker-status');
+      const keysDown = new Set();
+
+      function syncPlayUi() {
+        const playing = viewer && viewer.is_play_mode();
+        playBtn.classList.toggle('active', !!playing);
+        playBtn.textContent = playing ? 'Exit Play Mode' : 'Play Mode (3rd Person)';
+        uiRoot.style.display = playing ? 'none' : 'flex';
+        const isThird = viewer && viewer.camera_perspective() === 'third_person';
+        crosshair.style.display = (playing && !isThird) ? 'block' : 'none';
+        gameHud.style.display = playing ? 'flex' : 'none';
+        if (viewer) {
+          walkerCb.checked = viewer.walker_enabled();
+          walkerLanternCb.checked = viewer.walker_lantern_enabled();
+          const sc = viewer.walker_scale();
+          walkerScaleInput.value = sc.toFixed(2);
+          walkerScaleVal.textContent = sc.toFixed(2) + '×';
+          bakeQualitySelect.value = viewer.bake_quality();
+        }
+      }
+
+      function enterPlayMode() {
+        if (!viewer || !viewer.has_scene()) {
+          status.textContent = 'Load a scene first before entering Play Mode.';
+          return;
+        }
+        if (viewer.enter_play_mode()) {
+          keysDown.clear();
+          syncPlayUi();
+          canvas.focus();
+          if (canvas.requestPointerLock) {
+            try { canvas.requestPointerLock(); } catch (_) {}
+          }
+        }
+      }
+
+      function exitPlayMode() {
+        if (!viewer) return;
+        keysDown.clear();
+        viewer.set_move_input(0, 0, false, false);
+        viewer.exit_play_mode();
+        if (document.pointerLockElement === canvas && document.exitPointerLock) {
+          try { document.exitPointerLock(); } catch (_) {}
+        }
+        syncPlayUi();
+      }
+
+      playBtn.addEventListener('click', () => {
+        if (viewer?.is_play_mode()) exitPlayMode();
+        else enterPlayMode();
+      });
+      exitPlayBtn.addEventListener('click', exitPlayMode);
+      toggleCamBtn.addEventListener('click', () => {
+        if (viewer && viewer.is_play_mode()) {
+          viewer.toggle_camera_perspective();
+          syncPlayUi();
+        }
+      });
+      walkerCb.addEventListener('change', e => {
+        if (viewer) { viewer.set_walker_enabled(e.target.checked); syncPlayUi(); }
+      });
+      walkerLanternCb.addEventListener('change', () => {
+        if (viewer) { viewer.toggle_walker_lantern(); syncPlayUi(); }
+      });
+      walkerScaleInput.addEventListener('input', () => {
+        const sc = parseFloat(walkerScaleInput.value);
+        walkerScaleVal.textContent = sc.toFixed(2) + '×';
+        if (viewer) viewer.set_walker_scale(sc);
+      });
+      document.getElementById('walker-respawn').addEventListener('click', () => {
+        if (viewer) { viewer.respawn_walker_ahead(); syncPlayUi(); }
+      });
+      document.getElementById('walker-call').addEventListener('click', () => {
+        if (viewer) viewer.call_walker();
+      });
+
+      function pushMoveInput(jumpNow = false) {
+        if (!viewer || !viewer.is_play_mode()) return;
+        const fwd = (keysDown.has('KeyW') || keysDown.has('ArrowUp') ? 1 : 0)
+          - (keysDown.has('KeyS') || keysDown.has('ArrowDown') ? 1 : 0);
+        const right = (keysDown.has('KeyD') || keysDown.has('ArrowRight') ? 1 : 0)
+          - (keysDown.has('KeyA') || keysDown.has('ArrowLeft') ? 1 : 0);
+        const sprint = keysDown.has('ShiftLeft') || keysDown.has('ShiftRight');
+        viewer.set_move_input(fwd, right, sprint, jumpNow);
       }
 
       // --- Keyboard controls ---
       window.addEventListener('keydown', (e) => {
         if (!viewer) return;
+        if (viewer.is_play_mode()) {
+          if (e.key === 'Escape' || e.key === 'Tab') {
+            exitPlayMode();
+            e.preventDefault(); return;
+          }
+          if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight'].includes(e.code)) {
+            keysDown.add(e.code);
+            pushMoveInput(false);
+            e.preventDefault(); return;
+          }
+          if (e.code === 'Space') {
+            pushMoveInput(true);
+            e.preventDefault(); return;
+          }
+          if (e.code === 'KeyV') {
+            viewer.toggle_camera_perspective();
+            syncPlayUi();
+            e.preventDefault(); return;
+          }
+          if (e.code === 'KeyF') {
+            viewer.toggle_flashlight();
+            e.preventDefault(); return;
+          }
+          if (e.code === 'KeyC') {
+            viewer.call_walker();
+            e.preventDefault(); return;
+          }
+          if (e.code === 'KeyR') {
+            viewer.respawn_walker_ahead();
+            e.preventDefault(); return;
+          }
+          if (e.code === 'KeyN') {
+            viewer.toggle_walker_lantern();
+            e.preventDefault(); return;
+          }
+          if (e.code === 'KeyL') {
+            viewer.shoot_torch();
+            e.preventDefault(); return;
+          }
+          return;
+        }
         if (e.key === 'Escape' && viewer.vertex_grab_active()) {
           viewer.end_vertex_grab(false); grabStart = null; grabPending = false;
           document.getElementById('vertex-status').textContent = 'Deformation cancelled.';
@@ -773,6 +1041,10 @@
         if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
         if (e.key.toLowerCase() === 'v') {
           const mode = document.getElementById('vertex-mode'); mode.checked = !mode.checked;
+          e.preventDefault(); return;
+        }
+        if (e.key.toLowerCase() === 'c' && viewer.walker_enabled()) {
+          viewer.call_walker();
           e.preventDefault(); return;
         }
         const result = viewer.on_key_down(e.key);
@@ -785,6 +1057,11 @@
 
       window.addEventListener('keyup', (e) => {
         if (!viewer) return;
+        if (viewer.is_play_mode()) {
+          keysDown.delete(e.code);
+          pushMoveInput(false);
+          return;
+        }
         viewer.on_key_up(e.key);
       });
 
@@ -792,6 +1069,20 @@
       canvas.addEventListener('mousedown', (e) => {
         if (!viewer) return;
         canvas.focus();
+        if (viewer.is_play_mode()) {
+          if (document.pointerLockElement !== canvas && canvas.requestPointerLock) {
+            try { canvas.requestPointerLock(); } catch (_) {}
+          } else if (e.button === 0) {
+            viewer.shoot_torch();
+          } else if (e.button === 2) {
+            viewer.toggle_flashlight();
+          }
+          leftDown = e.button === 0;
+          lastX = e.clientX;
+          lastY = e.clientY;
+          e.preventDefault();
+          return;
+        }
         if (viewer.vertex_grab_active()) return;
         if (e.button === 0 && !e.shiftKey && document.getElementById('vertex-mode').checked) {
           const rect = canvas.getBoundingClientRect();
@@ -828,12 +1119,18 @@
       });
 
       canvas.addEventListener('mousemove', (e) => {
-        const dx = e.clientX - lastX;
-        const dy = e.clientY - lastY;
+        const dx = document.pointerLockElement === canvas ? e.movementX : (e.clientX - lastX);
+        const dy = document.pointerLockElement === canvas ? e.movementY : (e.clientY - lastY);
         lastX = e.clientX;
         lastY = e.clientY;
 
         if (!viewer) return;
+        if (viewer.is_play_mode()) {
+          if (document.pointerLockElement === canvas || leftDown) {
+            viewer.look_first_person(dx, dy);
+          }
+          return;
+        }
         if (viewer.vertex_grab_active()) return;
         if (viewer.is_interacting()) {
           viewer.on_interact_mouse_move(dx, dy);
@@ -857,7 +1154,12 @@
 
       canvas.addEventListener('wheel', (e) => {
         e.preventDefault();
-        if (viewer && !viewer.is_interacting()) {
+        if (!viewer) return;
+        if (viewer.is_play_mode()) {
+          viewer.zoom_third_person(e.deltaY);
+          return;
+        }
+        if (!viewer.is_interacting()) {
           viewer.zoom(-e.deltaY * 0.1);
         }
       }, { passive: false });
@@ -941,6 +1243,16 @@
             if (primList.children.length !== viewer.primitive_count()) refreshPrimList();
             if (document.getElementById('quality-controls').open) document.getElementById('culling-stats').textContent = `${viewer.shell_face_count().toLocaleString()} shell faces · ${viewer.importance_kept_count().toLocaleString()} tets above threshold`;
             if (document.getElementById('quality-controls').open) document.getElementById('collision-stats').textContent = `${viewer.collision_triangle_count().toLocaleString()} collision triangles`;
+            if (viewer.is_play_mode()) {
+              const camMode = viewer.camera_perspective() === 'third_person' ? '3rd Person' : '1st Person';
+              const fl = viewer.flashlight_enabled() ? 'Light ON' : 'Light OFF';
+              const st = viewer.walker_state();
+              gameHudState.textContent = `${camMode} · ${st} · ${fl}`;
+            } else if (viewer.has_walker_model()) {
+              walkerStatus.textContent = viewer.walker_enabled()
+                ? `Active · ${viewer.walker_state()}`
+                : 'Soldier.glb ready (toggle AI Walker or enter Play Mode)';
+            }
             if (grabPending && !viewer.vertex_grab_active()) {
               grabPending = false;
               document.getElementById('vertex-status').textContent = 'Deformation kept.';

@@ -1,9 +1,9 @@
 struct Frame { eye:vec4f, probe:vec4f, counts:vec4u, components:vec4f, probes:array<vec4f,5>, influence:vec4f, trace_counts:vec4u }
 @group(0) @binding(0) var<uniform> frame:Frame;
 @group(0) @binding(1) var<storage,read> vertices:array<f32>;
-@group(0) @binding(2) var<storage,read> indices:array<u32>;
+@group(0) @binding(2) var<storage,read> indices:array<vec4u>;
 @group(0) @binding(3) var<storage,read> density:array<f32>;
-@group(0) @binding(4) var<storage,read> neighbors:array<i32>;
+@group(0) @binding(4) var<storage,read> neighbors:array<vec4i>;
 @group(0) @binding(5) var<storage,read> diffuse:array<vec2u>;
 @group(0) @binding(6) var<storage,read> shadow_geometry:array<vec4u>;
 @group(0) @binding(7) var output:texture_storage_2d_array<rgba16float,write>;
