@@ -58,6 +58,7 @@ struct EnvUniform { params0: vec4<f32>, params1: vec4<f32> };
 @group(1) @binding(12) var<uniform> env_params: EnvUniform;
 @group(1) @binding(13) var<storage, read> ft_material: array<u32>;
 @group(1) @binding(14) var<storage, read> ft_normal: array<u32>;
+@group(1) @binding(15) var env_irradiance: texture_cube<f32>;
 
 struct CharShadowUniform {
     shadow_vp: mat4x4<f32>,
@@ -391,20 +392,22 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    let hdri_diff_scale = env_params.params0.x * env_params.params1.x;
     let hdri_spec_scale = env_params.params0.x * env_params.params1.y;
     let do_direct_px = snapshot.lights >= 1u && snapshot.lights <= 4u;
     let do_char_shadow = char_shadow.params.w > 0.5;
     var direct = vec3<f32>(0.0);
+    var hdri_diff = vec3<f32>(0.0);
     var hdri_spec = vec3<f32>(0.0);
     var world_p = vec3<f32>(0.0);
     var have_world_p = false;
 
-    if (do_direct_px || hdri_spec_scale > 0.0 || do_char_shadow) {
+    if (do_direct_px || hdri_diff_scale > 0.0 || hdri_spec_scale > 0.0 || do_char_shadow) {
         let c2w = mat3x3<f32>(uniforms.c2w_col0.xyz, uniforms.c2w_col1.xyz, uniforms.c2w_col2.xyz);
         let ray_world = c2w * vec3<f32>(ray_xy, 1.0);
         world_p = uniforms.cam_pos_pad.xyz + ray_world * z_f;
         have_world_p = true;
-        if (do_direct_px || hdri_spec_scale > 0.0) {
+        if (do_direct_px || hdri_diff_scale > 0.0 || hdri_spec_scale > 0.0) {
         var m = unpack_material_ft(cell_materials[in.tet_id]);
         if (has_chart && ft_info.y != 0u) {
             m.roughness = 0.04 + 0.96 * chart_rough_u;
@@ -463,35 +466,52 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
             direct *= back_fade;
         }
 
-        if (hdri_spec_scale > 0.0 && back_fade > 0.0) {
+        if (hdri_diff_scale > 0.0 || (hdri_spec_scale > 0.0 && back_fade > 0.0)) {
             let sky_vis = clamp(f32(in.n_sky.w) * f32(sf_f), 0.0, 1.0);
             let ao_eff = mix(1.0, sky_vis, env_params.params1.z);
-            let spec_ao = clamp(
-                pow(co + ao_eff, exp2(-16.0 * m.roughness - 1.0)) - 1.0 + ao_eff,
-                0.0,
-                1.0,
-            );
             let cs = env_params.params0.yz;
-            let max_mip = env_params.params0.w;
-            let r_dir = rotate_yaw_z_ft(reflect(-v, n), cs);
             let n_dir = rotate_yaw_z_ft(n, cs);
-            // Inverse of quadratic prefilter roughness mapping r = 0.04 + 0.96 * (mip / max_mip)^2
-            let lod = sqrt(clamp((m.roughness - 0.04) / 0.96, 0.0, 1.0)) * max_mip;
-            let env_spec = textureSampleLevel(env_cube, env_sampler, r_dir, lod).rgb;
-            let env_broad = textureSampleLevel(env_cube, env_sampler, n_dir, max_mip).rgb;
             let eo_lut = energy_lookup(m.roughness, co);
             let fb = m.f0 + (1.0 - m.f0) / 21.0;
             let C_o = fb * fb * eo_lut.z / max(1.0 - fb * (1.0 - eo_lut.z), vec3<f32>(1e-6));
-            hdri_spec = (1.0 - m.retro)
-                * ((m.f0 * eo_lut.x + (1.0 - m.f0) * eo_lut.y) * env_spec
-                   + C_o * (1.0 - eo_lut.x) * env_broad)
-                * (hdri_spec_scale * spec_ao * back_fade);
+            if (hdri_diff_scale > 0.0) {
+                let co_g = dot(n_geom, v);
+                let n_diff_g = select(n_geom, energy_unit(n_geom + (0.05 - co_g) * v), co_g < 0.05);
+                let n_diff_dir = rotate_yaw_z_ft(n_diff_g, cs);
+                let irr = textureSampleLevel(env_irradiance, env_sampler, n_diff_dir, 0.0).rgb;
+                let eo_total = clamp(
+                    m.f0 * eo_lut.x + (1.0 - m.f0) * eo_lut.y + C_o * (1.0 - eo_lut.x),
+                    vec3<f32>(0.0),
+                    vec3<f32>(1.0),
+                );
+                let diff_fade = select(1.0, smoothstep(-0.75, -0.45, co_g), n_len > 1e-5);
+                hdri_diff = (1.0 - m.retro) * (1.0 - eo_total) * irr
+                    * (hdri_diff_scale * ao_eff * diff_fade);
+            }
+            if (hdri_spec_scale > 0.0 && back_fade > 0.0) {
+                let spec_ao = clamp(
+                    pow(co + ao_eff, exp2(-16.0 * m.roughness - 1.0)) - 1.0 + ao_eff,
+                    0.0,
+                    1.0,
+                );
+                let max_mip = env_params.params0.w;
+                let r_dir = rotate_yaw_z_ft(reflect(-v, n), cs);
+                // Inverse of quadratic prefilter roughness mapping r = 0.04 + 0.96 * (mip / max_mip)^2
+                let lod = sqrt(clamp((m.roughness - 0.04) / 0.96, 0.0, 1.0)) * max_mip;
+                let env_spec = textureSampleLevel(env_cube, env_sampler, r_dir, lod).rgb;
+                let env_broad = textureSampleLevel(env_cube, env_sampler, n_dir, max_mip).rgb;
+                hdri_spec = (1.0 - m.retro)
+                    * ((m.f0 * eo_lut.x + (1.0 - m.f0) * eo_lut.y) * env_spec
+                       + C_o * (1.0 - eo_lut.x) * env_broad)
+                    * (hdri_spec_scale * spec_ao * back_fade);
+            }
         }
         }
     }
 
-    // diff_int carries HDRI diffuse (when lights <= 4) or direct+HDRI diffuse (when lights > 4).
+    // diff_int carries direct diffuse when lights > 4 (0 when lights <= 4); hdri_diff is per-pixel.
     // spec_int carries probe specular (when lights <= 4) or direct+probe specular (when lights > 4).
+    let diff_total = vec3<f32>(diff_int) + hdri_diff * alpha;
     var rgb: vec3<f32>;
     if (do_char_shadow && have_world_p) {
         let occ = eval_char_shadow(world_p);
@@ -499,15 +519,15 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
         if (char_shadow.extra.y > 0.5) {
             let direct_mul = (1.0 - clamp(occ.x * 0.94, 0.0, 0.96)) * ao_mul;
             let amb_mul = (1.0 - clamp(occ.x * char_shadow.params.x, 0.0, 0.88)) * ao_mul;
-            rgb = (vec3<f32>(diff_int) * albedo + hdri_spec * alpha + vec3<f32>(spec_int)) * amb_mul
+            rgb = (diff_total * albedo + hdri_spec * alpha + vec3<f32>(spec_int)) * amb_mul
                 + direct * (alpha * direct_mul);
         } else {
             let env_mul = char_shadow_tint(occ.x, char_shadow.params.x, char_shadow.extra.w) * ao_mul;
-            rgb = (vec3<f32>(diff_int) * albedo + hdri_spec * alpha) * env_mul
+            rgb = (diff_total * albedo + hdri_spec * alpha) * env_mul
                 + (direct * alpha + vec3<f32>(spec_int)) * ao_mul;
         }
     } else {
-        rgb = vec3<f32>(diff_int) * albedo + (direct + hdri_spec) * alpha + vec3<f32>(spec_int);
+        rgb = diff_total * albedo + (direct + hdri_spec) * alpha + vec3<f32>(spec_int);
     }
     return vec4<f32>(rgb, alpha) * in.params.z;
 }

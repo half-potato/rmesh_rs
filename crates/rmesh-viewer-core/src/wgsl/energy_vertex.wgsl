@@ -598,11 +598,12 @@ fn shade_one_corner(
         return CornerShade(tot,vec2u(0u,0u),vec2u(0u,0u));
     }
     // Selective forward Phong in energy_interval_ft evaluates:
-    //   - per-pixel HDRI specular ALWAYS (so exclude hdri_spec_gouraud from split_spec)
-    //   - per-pixel direct lights 0..n_lights when n_lights <= 4 (so split_diff carries only
-    //     HDRI diffuse and split_spec carries only probe specular; zero double-counting).
+    //   - per-pixel HDRI diffuse + HDRI specular ALWAYS using front-entry-face normals (+ ft_normal)
+    //     (so exclude both hdri_diff_unit and hdri_spec_gouraud from split_diff/split_spec)
+    //   - per-pixel direct lights 0..n_lights when n_lights <= 4 (so split_diff is 0 and
+    //     split_spec carries only probe specular; zero double-counting).
     let per_px_direct=n_lights<=4u;
-    let split_diff=select(diff_unit, comp_d*hdri_diff_unit, per_px_direct);
+    let split_diff=select(comp_d*direct_diffuse_unit, vec3f(0.0), per_px_direct);
     let split_spec=select(comp_s*direct_specular+comp_p*probe_spec, comp_p*probe_spec, per_px_direct);
     return CornerShade(tot,pack_rgb16(split_diff),pack_rgb16(split_spec));
 }

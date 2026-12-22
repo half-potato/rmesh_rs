@@ -211,6 +211,8 @@ pub struct EnergyForward {
     capture: Pass,
     visibility: Pass,
     sky_visibility: Pass,
+    sky_ao_smooth_ab: Pass,
+    sky_ao_smooth_ba: Pass,
     visibility_ready: bool,
     pub(crate) probes_stale: bool,
     filters: Vec<Pass>,
@@ -557,6 +559,16 @@ impl EnergyForward {
             });
             layout_entries.push(ro_storage(13, wgpu::ShaderStages::FRAGMENT));
             layout_entries.push(ro_storage(14, wgpu::ShaderStages::FRAGMENT));
+            layout_entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 15,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::Cube,
+                    multisampled: false,
+                },
+                count: None,
+            });
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("energy_face_textures_bgl"),
                 entries: &layout_entries,
@@ -597,6 +609,10 @@ impl EnergyForward {
             bg_entries.push(wgpu::BindGroupEntry {
                 binding: 14,
                 resource: ft_normal_buf.as_entire_binding(),
+            });
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 15,
+                resource: wgpu::BindingResource::TextureView(&hdri.irradiance_cube_view),
             });
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("energy_face_textures_bg"),
@@ -932,6 +948,97 @@ impl EnergyForward {
             ],
             vert_dispatch,
         );
+        // Build compact 1-ring dense-tet vertex adjacency CSR for one-time bilateral Sky AO smoothing.
+        let v_count = scene.vertex_count as usize;
+        let mut v_adj: Vec<Vec<u32>> = vec![Vec::new(); v_count];
+        for t in 0..base_tets {
+            if scene.densities[t] <= 0.1 {
+                continue;
+            }
+            let ids = &scene.indices[4 * t..4 * t + 4];
+            for a in 0..4 {
+                let va = ids[a] as usize;
+                if va >= v_count {
+                    continue;
+                }
+                let list = &mut v_adj[va];
+                for b in 0..4 {
+                    if a != b {
+                        let vb = ids[b];
+                        if (vb as usize) < v_count {
+                            list.push(vb);
+                        }
+                    }
+                }
+            }
+        }
+        let mut adj_offsets: Vec<u32> = Vec::with_capacity(v_count + 1);
+        let mut adj_neighbors: Vec<u32> = Vec::with_capacity(v_count * 12);
+        adj_offsets.push(0);
+        for list in &mut v_adj {
+            list.sort_unstable();
+            list.dedup();
+            if list.len() > 24 {
+                list.truncate(24);
+            }
+            adj_neighbors.extend_from_slice(list);
+            adj_offsets.push(adj_neighbors.len() as u32);
+        }
+        if adj_neighbors.is_empty() {
+            adj_neighbors.push(0);
+        }
+        let adj_offsets_buf = buffer(
+            device,
+            "sky_ao_adj_offsets",
+            bytemuck::cast_slice(&adj_offsets),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let adj_neighbors_buf = buffer(
+            device,
+            "sky_ao_adj_neighbors",
+            bytemuck::cast_slice(&adj_neighbors),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let vertex_sky_ao_tmp = storage(
+            device,
+            "per-vertex sky AO ping-pong buffer",
+            (scene.vertex_count as u64 * 8).max(16),
+        );
+        let smooth_params = buffer(
+            device,
+            "sky_ao_smooth_params",
+            bytemuck::cast_slice(&[scene.vertex_count, 0u32, 0u32, 0u32]),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let smooth_src = include_str!("wgsl/smooth_sky_ao.wgsl");
+        let sky_ao_smooth_ab = make_pass(
+            device,
+            smooth_src,
+            "smooth_sky_ao",
+            &[
+                (0, smooth_params.as_entire_binding()),
+                (1, buffers.vertex_normals.as_entire_binding()),
+                (2, adj_offsets_buf.as_entire_binding()),
+                (3, adj_neighbors_buf.as_entire_binding()),
+                (4, vertex_sky_ao.as_entire_binding()),
+                (5, vertex_sky_ao_tmp.as_entire_binding()),
+            ],
+            vert_dispatch,
+        );
+        let sky_ao_smooth_ba = make_pass(
+            device,
+            smooth_src,
+            "smooth_sky_ao",
+            &[
+                (0, smooth_params.as_entire_binding()),
+                (1, buffers.vertex_normals.as_entire_binding()),
+                (2, adj_offsets_buf.as_entire_binding()),
+                (3, adj_neighbors_buf.as_entire_binding()),
+                (4, vertex_sky_ao_tmp.as_entire_binding()),
+                (5, vertex_sky_ao.as_entire_binding()),
+            ],
+            vert_dispatch,
+        );
         let source = format!(
             "{}\n{}",
             include_str!("wgsl/probe_cube.wgsl"),
@@ -971,6 +1078,8 @@ impl EnergyForward {
             capture,
             visibility: visibility_pass,
             sky_visibility,
+            sky_ao_smooth_ab,
+            sky_ao_smooth_ba,
             visibility_ready: false,
             probes_stale: false,
             filters,
@@ -1058,6 +1167,10 @@ impl EnergyForward {
             if need_vis {
                 self.visibility.dispatch_into(&mut pass);
                 self.sky_visibility.dispatch_into(&mut pass);
+                for _ in 0..2 {
+                    self.sky_ao_smooth_ab.dispatch_into(&mut pass);
+                    self.sky_ao_smooth_ba.dispatch_into(&mut pass);
+                }
                 self.capture_cache.dispatch_into(&mut pass);
                 self.visibility_ready = true;
             }

@@ -222,20 +222,58 @@ fn bake_sky_visibility(@builtin(global_invocation_id) id:vec3u){
     // Tight local contact-AO radius with quadratic distance falloff so nearby crevices cast
     // crisp grounding shadows while indoor walls/ceilings never darken interior HDRI relighting.
     let ao_radius=min(frame.eye.w, clamp(frame.influence.x*0.07, 0.25, 0.75));
-    let ao_bias=max(frame.probe.w*200.0, ao_radius*0.02);
+    let ao_bias=max(frame.probe.w*200.0, ao_radius*0.04);
+    // Volumetric surface slabs have finite tet thickness (back/mid vertices sit inside the wall
+    // behind the front density ramp). Walk cleanly along the outward normal until we clear the
+    // local surface slab into free air so interior/rippled wall vertices never self-occlude,
+    // while real crevices/undercuts (>> max_push) keep crisp grounding contact shadows.
+    let max_push=ao_radius*0.20;
+    let air_clear=ao_radius*0.05;
+    var t_push=0.0;
+    var air_dist=0.0;
+    var exit_t=0.0;
+    var exit_cell=start_cell;
+    var push_cell=start_cell;
+    for(var ps=0u;ps<28u;ps++){
+        let seg=segment(p,n,t_push,max_push,push_cell);
+        let dt=max(seg.end-t_push,0.0);
+        let rho=select(0.0, max(density[u32(seg.cell)],0.0), seg.cell>=0 && u32(seg.cell)<active_tet_count());
+        if(rho<1.5){
+            let need=max(air_clear-air_dist,0.0);
+            if(dt>=need){
+                exit_t=t_push+need;
+                exit_cell=seg.cell;
+                air_dist=air_clear;
+                break;
+            }
+            air_dist+=dt;
+            exit_t=seg.end;
+            exit_cell=seg.cell;
+        } else {
+            air_dist=0.0;
+            exit_t=seg.end;
+            exit_cell=seg.next;
+        }
+        if(!seg.hit || seg.end>=max_push){break;}
+        t_push=seg.end;
+        push_cell=seg.next;
+    }
+    let p_ao=p+n*exit_t;
     var vis_sum=0.0;
     var bent_sum=vec3f(0.0);
     const N_SKY:u32=16u;
     for(var s=0u;s<N_SKY;s++){
-        let u=(f32(s)+0.5)/f32(N_SKY);
+        // Clamp cosine-weighted sampling away from ultra-grazing (>58 deg) angles that graze
+        // across the local volumetric surface slab on flat walls, doors, and paper.
+        let u=((f32(s)+0.5)/f32(N_SKY))*0.72;
         let v=f32(reverseBits(s))*2.3283064365386963e-10;
         let phi=6.28318530718*v+rot;
         let ct=sqrt(max(1.0-u,0.0));
         let st=sqrt(max(u,0.0));
         let dir=normalize(tangent*(cos(phi)*st)+bitangent*(sin(phi)*st)+n*ct);
-        var tau=0.0;var t=0.0;var cell=start_cell;
+        var tau=0.0;var t=0.0;var cell=exit_cell;
         for(var step=0u;step<128u;step++){
-            let seg=segment(p,dir,t,ao_radius,cell);
+            let seg=segment(p_ao,dir,t,ao_radius,cell);
             if(seg.cell>=0 && u32(seg.cell)<active_tet_count()){
                 let t0=max(t,ao_bias);
                 let dt=max(seg.end-t0,0.0);
@@ -253,7 +291,7 @@ fn bake_sky_visibility(@builtin(global_invocation_id) id:vec3u){
         vis_sum+=trans;
         bent_sum+=dir*trans;
     }
-    let sky_vis=clamp(0.22+0.78*(vis_sum/f32(N_SKY)),0.0,1.0);
+    let sky_vis=clamp(0.25+0.75*(vis_sum/f32(N_SKY)),0.0,1.0);
     let bent_len=length(bent_sum);
     let bent=select(n,bent_sum/max(bent_len,1e-8),bent_len>1e-5);
     sky_ao_rw[i]=vec2u(pack2x16float(bent.xy),pack2x16float(vec2f(bent.z,sky_vis)));
