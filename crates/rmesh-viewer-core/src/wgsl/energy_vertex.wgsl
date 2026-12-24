@@ -254,14 +254,17 @@ fn prepare_vertex_view(@builtin(global_invocation_id) id:vec3u){
         vertex_view_rw[i]=vec4u(0u);
         return;
     }
-    // Bend grazing normals slightly into the view-facing hemisphere so coarse curved
-    // geometry (e.g. thin tubes) does not drop discontinuously to black at co == 0.
+    // Bend grazing normals slightly into the view-facing hemisphere for HDRI/probe reflections
+    // so coarse curved geometry (e.g. thin tubes) does not drop discontinuously to black at co == 0.
     let n=select(n_raw, energy_unit(n_raw+(0.05-co_raw)*v), co_raw<0.05);
     let co=max(dot(n,v),0.05);
 
+    // Direct lights use the unbent one-sided normal (matching sdir) and smoothly taper
+    // razor-grazing slivers so back-facing / grazing vertices never hit the co=0.05 retro peak.
+    let direct_fade=smoothstep(0.0, 0.08, co_raw);
     let vl=vertex_light[i];
-    let lit_count=vl.w & 0x1fu;
-    let mirrored=2.0*co*n-v;
+    let lit_count=select(0u, vl.w & 0x1fu, direct_fade>0.0);
+    let mirrored_raw=2.0*co_raw*n_raw-v;
     var power0=vec3f(0.0);
     var ci0=0.0;
     var sin_nh0=0.0;
@@ -273,11 +276,11 @@ fn prepare_vertex_view(@builtin(global_invocation_id) id:vec3u){
         let lamp=snapshot.lamps[li0];
         let delta=lamp.position.xyz-p;
         let l=delta/max(length(delta),1e-8);
-        power0=vec3f(bitcast<f32>(vl.x),bitcast<f32>(vl.y),bitcast<f32>(vl.z));
+        power0=vec3f(bitcast<f32>(vl.x),bitcast<f32>(vl.y),bitcast<f32>(vl.z))*direct_fade;
         ci0=f32(vl.w>>16u)*(1.0/65535.0);
-        retro_rgb=vec3f(energy_ggx(n,l,mirrored,0.25)*ci0*3.141592653589793)*power0;
+        retro_rgb=vec3f(energy_ggx(n_raw,l,mirrored_raw,0.25)*ci0*3.141592653589793)*power0;
         let h=energy_unit(l+v);
-        let t=cross(n,h);
+        let t=cross(n_raw,h);
         sin_nh0=clamp(length(t),0.0,1.0);
         let om=1.0-clamp(dot(l,h),0.0,1.0);
         let om2=om*om;
@@ -292,10 +295,10 @@ fn prepare_vertex_view(@builtin(global_invocation_id) id:vec3u){
             let delta=lamp.position.xyz-p;
             let dist2=dot(delta,delta);
             let l=delta/max(sqrt(dist2),1e-8);
-            let ci=dot(n,l);
+            let ci=dot(n_raw,l);
             if(ci<=0.0){continue;}
-            let power=light_power_vis(vis,lamp,delta,dist2);
-            retro_rgb+=vec3f(energy_ggx(n,l,mirrored,0.25)*ci*3.141592653589793)*power;
+            let power=light_power_vis(vis,lamp,delta,dist2)*direct_fade;
+            retro_rgb+=vec3f(energy_ggx(n_raw,l,mirrored_raw,0.25)*ci*3.141592653589793)*power;
         }
     }
 
@@ -533,9 +536,10 @@ fn shade_one_corner(
         }
     } else if(lit_code>1u){
         let p=position(i);let n=vertex_normal(i);let v=energy_unit(frame.eye.xyz-p);
+        let direct_fade=smoothstep(0.0, 0.08, dot(n, v));
         let tbase=16u*i;
         let go=2.0/max(co+sqrt(a2+one_minus_a2*co*co),1e-8);
-        for(var li=0u;li<n_lights;li++){
+        for(var li=0u;li<n_lights && direct_fade>0.0;li++){
             let vis=transport[tbase+li];
             if(vis<=0.0){continue;}
             let lamp=snapshot.lamps[li];
@@ -544,7 +548,7 @@ fn shade_one_corner(
             let l=delta/max(sqrt(dist2),1e-8);
             let ci=dot(n,l);
             if(ci<=0.0){continue;}
-            let power=light_power_vis(vis,lamp,delta,dist2);
+            let power=light_power_vis(vis,lamp,delta,dist2)*direct_fade;
             let ei=energy_alloc_fb(m.roughness,ci,m.f0,fb);
             let view_diffuse_unit=one_minus_retro*(1.0-ei.total)*(1.0-eo.total)/max(1.0-ei.mean,vec3f(1e-6))*ci;
             let h=energy_unit(l+v);

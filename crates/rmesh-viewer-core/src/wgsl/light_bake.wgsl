@@ -265,7 +265,8 @@ fn bake(@builtin(global_invocation_id) id:vec3u) {
     let center = (v[0] + v[1] + v[2] + v[3]) * 0.25;
     // A tiny relative inset makes the starting cell unambiguous at shared
     // vertices. Unlike a receiver-depth bias it shrinks with the cell size.
-    let p = mix(vertex(i), center, 0.0001);
+    let v_pos = vertex(i);
+    let p_base = mix(v_pos, center, 0.0001);
 
     if (params.control.z == 1u) {
         // No material response, intensity, or distance attenuation in this cache.
@@ -276,13 +277,55 @@ fn bake(@builtin(global_invocation_id) id:vec3u) {
         let do_nl_cull = nl_margin > -1.5;
         var n_unit = vec3f(0.0);
         var has_n = false;
-        if (do_nl_cull) {
-            let raw_n = -normal(i);
-            let n2 = dot(raw_n, raw_n);
-            if (n2 > 1e-12) {
-                n_unit = raw_n * inverseSqrt(n2);
-                has_n = true;
+        let raw_n_e = -normal(i);
+        let n2_e = dot(raw_n_e, raw_n_e);
+        if (n2_e > 1e-12) {
+            n_unit = raw_n_e * inverseSqrt(n2_e);
+            has_n = true;
+        }
+        // Exit local volumetric surface slab along the outward normal into free air (matching
+        // bake_sky_visibility) so back/mid-slab vertices on foliage, grass, and bumpy surfaces
+        // do not self-shadow into dark origami facets under direct lights / flashlights.
+        var p = p_base;
+        var start_cell = i32(cell);
+        if (has_n) {
+            let local_len = max(
+                max(length(v[0] - v_pos), length(v[1] - v_pos)),
+                max(length(v[2] - v_pos), length(v[3] - v_pos)),
+            );
+            let max_push = clamp(local_len * 0.75, 0.002, 0.06);
+            let air_clear = clamp(local_len * 0.15, 0.0005, 0.012);
+            let active_n = active_tet_count();
+            var t_push = 0.0;
+            var air_dist = 0.0;
+            var exit_t = 0.0;
+            var exit_cell = start_cell;
+            var push_cell = start_cell;
+            for (var ps = 0u; ps < 12u; ps++) {
+                let seg = segment(p_base, n_unit, t_push, max_push, push_cell);
+                let dt = max(seg.end - t_push, 0.0);
+                let rho = select(0.0, max(density[u32(seg.cell)], 0.0), seg.cell >= 0 && u32(seg.cell) < active_n);
+                if (rho < 1.5) {
+                    let need = max(air_clear - air_dist, 0.0);
+                    if (dt >= need) {
+                        exit_t = t_push + need;
+                        exit_cell = seg.cell;
+                        break;
+                    }
+                    air_dist += dt;
+                    exit_t = seg.end;
+                    exit_cell = seg.cell;
+                } else {
+                    air_dist = 0.0;
+                    exit_t = seg.end;
+                    exit_cell = seg.next;
+                }
+                if (!seg.hit || seg.end >= max_push) { break; }
+                t_push = seg.end;
+                push_cell = seg.next;
             }
+            p = p_base + n_unit * exit_t;
+            start_cell = exit_cell;
         }
         // Adaptive refinement pass 2: check coarse representative neighbors in Morton order.
         let eps = bitcast<f32>(params.opt1.y);
@@ -329,7 +372,7 @@ fn bake(@builtin(global_invocation_id) id:vec3u) {
                         continue;
                     }
                 }
-                if (has_n && dot(n_unit, l) < nl_margin) {
+                if (do_nl_cull && has_n && dot(n_unit, l) < nl_margin) {
                     values[lane] = select(0.0, -1.0, adaptive_pass == 1u);
                     continue;
                 }
@@ -346,12 +389,14 @@ fn bake(@builtin(global_invocation_id) id:vec3u) {
                         continue;
                     }
                 }
-                values[lane] = visibility_opt(p, l, d, i32(cell));
+                values[lane] = visibility_opt(p, l, d, start_cell);
             }
             irradiance[4u * i + block] = values;
         }
         return;
     }
+
+    let p = p_base;
 
     let raw_n = -normal(i);
     let roughness = bitcast<f32>(sample_meta.y);

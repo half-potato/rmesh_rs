@@ -191,6 +191,9 @@ pub struct FaceTextureData {
     /// where each byte decodes as `(u - 128) / 127.0` (exact zero at 128).
     /// Empty when normal maps are absent.
     pub normal_dn8: Vec<u32>,
+    /// True when byte 3 of `material_f0_retro8` stores perceptual cubic-encoded retroreflection
+    /// (`round(cbrt(retro) * 255)`, decoded in shader as `u^3`) instead of legacy linear UNORM8.
+    pub retro_cubic: bool,
 }
 
 /// Spatially-adaptive Progressive Delaunay DAG LOD hierarchy.

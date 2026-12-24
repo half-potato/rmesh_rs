@@ -23,6 +23,7 @@ pub const FLAG_HAS_FT_MATERIAL: u32 = 1 << 2;
 pub const FLAG_HAS_FT_NORMAL: u32 = 1 << 3;
 pub const FLAG_HAS_EMPTY_HULL: u32 = 1 << 4;
 pub const FLAG_FT_SRGB_WEBP: u32 = 1 << 5;
+pub const FLAG_RETRO_CUBIC: u32 = 1 << 6;
 
 fn srgb_u8_to_lin_u8(v: u8) -> u8 {
     let u = v as f64 / 255.0;
@@ -1067,6 +1068,12 @@ impl Rmesh003Stream {
             (None, nt as u32, None)
         };
 
+        let retro_cubic = (self.manifest.flags & FLAG_RETRO_CUBIC) != 0;
+        let decode_retro = |u: u8| -> f32 {
+            let v = u as f32 / 255.0;
+            if retro_cubic { v * v * v } else { v }
+        };
+
         // Reorder per-tet arrays if LOD finest-cut-first permutation applies
         let (indices, densities, albedo_f32, energy_material, roughness_f32) =
             if let Some(ref perm) = perm {
@@ -1087,7 +1094,7 @@ impl Rmesh003Stream {
                     energy_material.push(raw_f0[i * 3] as f32 / 255.0);
                     energy_material.push(raw_f0[i * 3 + 1] as f32 / 255.0);
                     energy_material.push(raw_f0[i * 3 + 2] as f32 / 255.0);
-                    energy_material.push(raw_ret[i] as f32 / 255.0);
+                    energy_material.push(decode_retro(raw_ret[i]));
                 }
                 (indices, densities, albedo_f32, energy_material, roughness_f32)
             } else {
@@ -1104,7 +1111,7 @@ impl Rmesh003Stream {
                     energy_material.push(raw_f0[i * 3] as f32 / 255.0);
                     energy_material.push(raw_f0[i * 3 + 1] as f32 / 255.0);
                     energy_material.push(raw_f0[i * 3 + 2] as f32 / 255.0);
-                    energy_material.push(raw_ret[i] as f32 / 255.0);
+                    energy_material.push(decode_retro(raw_ret[i]));
                 }
                 (raw_indices, raw_dens, albedo_f32, energy_material, roughness_f32)
             };
@@ -1191,6 +1198,7 @@ impl Rmesh003Stream {
                     albedo_rgb8,
                     material_f0_retro8,
                     normal_dn8,
+                    retro_cubic,
                 })
             } else {
                 None

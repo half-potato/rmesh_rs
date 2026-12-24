@@ -101,7 +101,7 @@ impl BakeConfig {
             tau_cutoff: 8.0,
             max_steps: 4096,
             cull_cone: true,
-            nl_margin: 0.0,
+            nl_margin: -0.25,
             importance_thresh: 0.0,
             view_cull: false,
             view_margin: 1.05,

@@ -48,7 +48,7 @@ struct EnvUniform { params0: vec4<f32>, params1: vec4<f32> };
 @group(1) @binding(0) var<storage, read> ft_face_packed: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read> ft_charts: array<vec2<u32>>;
 @group(1) @binding(2) var<storage, read> ft_albedo: array<u32>;
-@group(1) @binding(3) var<uniform> ft_info: vec4<u32>; // .x=fallback_offset, .y=has_ft_mat, .z=has_ft_norm
+@group(1) @binding(3) var<uniform> ft_info: vec4<u32>; // .x=fallback_offset, .y=has_ft_mat, .z=has_ft_norm, .w=retro_cubic
 @group(1) @binding(4) var<storage, read> tet_indices: array<vec4<u32>>;
 @group(1) @binding(5) var<storage, read> vertex_phong: array<vec4<u32>>;
 @group(1) @binding(6) var<storage, read> cell_materials: array<vec4<u32>>;
@@ -415,7 +415,7 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
                       + unpack4x8unorm(ft_material[s1]) * w.y
                       + unpack4x8unorm(ft_material[s2]) * w.z;
             m.f0 = mat_v.xyz;
-            m.retro = mat_v.w;
+            m.retro = select(mat_v.w, mat_v.w * mat_v.w * mat_v.w, ft_info.w != 0u);
         }
         let p = world_p;
         let v = -energy_unit(ray_world);
@@ -437,10 +437,17 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
             }
         }
         let co_raw = dot(n_raw, v);
-        let n = select(n_raw, energy_unit(n_raw + (0.05 - co_raw) * v), co_raw < 0.05);
-        let co = max(dot(n, v), 0.05);
+        // Direct lights use the unbent one-sided surface normal (matching sdir shared_ray_flash
+        // and volumetric_relight): back-facing slivers evaluate to 0 instead of being bent onto
+        // co=0.05 where the retroreflection lobe peaks at 12x normal incidence. Smoothly taper
+        // razor-grazing slivers (co_raw in (0, 0.08)) so silhouettes never sparkle.
+        let direct_fade = select(
+            0.0,
+            smoothstep(0.0, 0.08, co_raw) * smoothstep(-0.08, 0.08, dot(n_geom, v)),
+            n_len > 1e-5,
+        );
 
-        if (do_direct_px && back_fade > 0.0) {
+        if (do_direct_px && direct_fade > 0.0) {
             let vis_vec = vec4<f32>(in.vis03) * f32(sf_f);
             for (var li = 0u; li < snapshot.lights; li++) {
                 let vis = clamp(vis_vec[li], 0.0, 1.0);
@@ -461,10 +468,14 @@ fn main_color_only(in: EnergyIntervalFtVsOut) -> @location(0) vec4<f32> {
                     );
                 }
                 let power = lamp.color.rgb * (lamp.color.w * emission * vis / max(dist2, 1e-6));
-                direct += energy_source(n, l, v, m.roughness, m.f0, albedo, m.retro) * power;
+                direct += energy_source(n_raw, l, v, m.roughness, m.f0, albedo, m.retro) * power;
             }
-            direct *= back_fade;
+            direct *= direct_fade;
         }
+
+        // HDRI diffuse/specular keep the view-hemisphere bent normal for smooth grazing rims.
+        let n = select(n_raw, energy_unit(n_raw + (0.05 - co_raw) * v), co_raw < 0.05);
+        let co = max(dot(n, v), 0.05);
 
         if (hdri_diff_scale > 0.0 || (hdri_spec_scale > 0.0 && back_fade > 0.0)) {
             let sky_vis = clamp(f32(in.n_sky.w) * f32(sf_f), 0.0, 1.0);

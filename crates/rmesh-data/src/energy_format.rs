@@ -94,9 +94,11 @@ pub fn parse(data: &[u8], offset: usize, nv: usize, nt: usize) -> Result<Option<
         .chunks_exact(4)
         .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
         .collect();
+    let retro_cubic = version == [1, 4, 3];
     ensure!(
-        version == [1, 4, 1] || (version == [1, 4, 2] && data.starts_with(b"RMESH002")),
-        "Unsupported energy version {version:?}; expected [1,4,1] or RMESH002 [1,4,2]"
+        version == [1, 4, 1]
+            || ((version == [1, 4, 2] || version == [1, 4, 3]) && data.starts_with(b"RMESH002")),
+        "Unsupported energy version {version:?}; expected [1,4,1] or RMESH002 [1,4,2]/[1,4,3]"
     );
     let values = |tag: &str, shape: &[usize]| -> Result<Vec<f32>> {
         let s = sections
@@ -122,7 +124,13 @@ pub fn parse(data: &[u8], offset: usize, nv: usize, nt: usize) -> Result<Option<
         ensure!(s.dtype == 2 && s.shape == shape, "Invalid UNORM8 dtype/shape for {tag}");
         Ok(s.bytes.iter().map(|&x| {
             let value = x as f32 / 255.0;
-            if tag == "roughness" { 0.04 + 0.96 * value } else { value }
+            if tag == "roughness" {
+                0.04 + 0.96 * value
+            } else if tag == "backscatter" && retro_cubic {
+                value * value * value
+            } else {
+                value
+            }
         }).collect())
     };
     let roughness = material_values("roughness", &[nt])?;
@@ -298,6 +306,7 @@ pub fn parse(data: &[u8], offset: usize, nv: usize, nt: usize) -> Result<Option<
             albedo_rgb8,
             material_f0_retro8,
             normal_dn8,
+            retro_cubic,
         })
     } else {
         None
@@ -694,5 +703,33 @@ mod tests {
             ],
         );
         assert!(crate::load_rmesh_raw(&oob_sites).is_err());
+    }
+
+    #[test]
+    fn v3_cubic_retro_decodes_small_backscatter_accurately() {
+        // Patch a v2 fixture to energy_version=[1,4,3] and backscatter u8=21 -> (21/255)^3 ≈ 0.0005586.
+        let mut v3 = v2_fixture(true);
+        let ev_tag = b"energy_version\0\0";
+        let pos = v3
+            .windows(ev_tag.len())
+            .position(|w| w == ev_tag)
+            .expect("energy_version tag");
+        assert_eq!(&v3[pos + 32..pos + 44], bytemuck::cast_slice(&[1i32, 4, 2]));
+        v3[pos + 32..pos + 44].copy_from_slice(bytemuck::cast_slice(&[1i32, 4, 3]));
+        let bs_tag = b"backscatter\0\0\0\0\0";
+        let bpos = v3
+            .windows(bs_tag.len())
+            .position(|w| w == bs_tag)
+            .expect("backscatter tag");
+        // Tag(16) + dtype(4) + rank(4) + shape[0](4) + len(4) = 32 bytes before u8 payload
+        v3[bpos + 32] = 21u8;
+        let (_, _, pbr) = crate::load_rmesh_raw(&v3).unwrap();
+        let pbr = pbr.unwrap();
+        let expected = (21.0f32 / 255.0).powi(3);
+        assert!(
+            (pbr.energy_material[4] - expected).abs() < 1e-7,
+            "expected cubic retro {expected}, got {}",
+            pbr.energy_material[4]
+        );
     }
 }

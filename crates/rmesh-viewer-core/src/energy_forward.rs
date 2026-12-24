@@ -469,7 +469,7 @@ impl EnergyForward {
                     fallback_offset,
                     u32::from(has_ft_material),
                     u32::from(has_ft_normal),
-                    0u32,
+                    u32::from(ft.retro_cubic),
                 ]),
                 wgpu::BufferUsages::UNIFORM,
             );

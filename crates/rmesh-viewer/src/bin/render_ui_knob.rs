@@ -317,10 +317,30 @@ fn main() {
         uniforms.min_t = pbr.render_min_t.unwrap_or(0.0);
         queue.write_buffer(&buffers.uniforms, 0, bytemuck::bytes_of(&uniforms));
 
-        // Bake HDRI + SkyAO once
+        let headlight_power: f32 = std::env::var("RMESH_HEADLIGHT_POWER")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        // sdir shared_ray_flash integrates colocated sigma * T_cam * T_light = sigma * T^2,
+        // whose opaque limit is 0.5 * (1 - exp(-2*tau)) -> 0.5, whereas single-transmittance
+        // rmesh_rs integrates vis * (1 - exp(-tau)) -> 1.0 (with slab-exit vis ~ 1.0).
+        // Scale calibrated sdir flash power by 0.5 so colocated headlight matches PyTorch 1:1.
+        let lamps: Vec<rmesh_interact::transform::Primitive> = if headlight_power > 0.0 {
+            let mut p = rmesh_interact::transform::Primitive::new(
+                rmesh_interact::transform::PrimitiveKind::PointLight,
+                "headlight",
+            );
+            p.transform.position = cam.pos;
+            p.color = Some([1.0, 0.98, 0.94, headlight_power * 0.5]);
+            vec![p]
+        } else {
+            Vec::new()
+        };
+
+        // Bake HDRI + SkyAO + optional headlight once
         for _ in 0..512 {
             let mut enc = device.create_command_encoder(&Default::default());
-            bake.record(&queue, &mut enc, &material, &[], cam.pos.to_array());
+            bake.record(&queue, &mut enc, &material, &lamps, cam.pos.to_array());
             queue.submit([enc.finish()]);
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             if bake.ready() {
@@ -330,7 +350,7 @@ fn main() {
         // Shade corners for this camera once
         {
             let mut enc = device.create_command_encoder(&Default::default());
-            bake.record(&queue, &mut enc, &material, &[], cam.pos.to_array());
+            bake.record(&queue, &mut enc, &material, &lamps, cam.pos.to_array());
             queue.submit([enc.finish()]);
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         }
